@@ -1,0 +1,5 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")"
+export KV=q4_1 CONTEXT=1048560 DRAFT=7 BATCH=512
+exec ./run "$@"

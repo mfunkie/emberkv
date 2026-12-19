@@ -1,0 +1,30 @@
+SwiGLU FP32 after two projections, K=6656, N=19968
+Projection matrix multiply excluded. Each result is per epilogue.
+
+1 token(s), 1 epilogue(s) per command buffer, 31 samples per variant
+Metal device: Apple M4 Pro
+Maximum absolute error: 6.860e-6 vs CPU, 3.815e-6 across GPU variants
+   fused: GPU    8.875 us [8.542, 8.958 IQR], wall  137.166 us
+separate: GPU   12.875 us [12.625, 13.000 IQR], wall  143.417 us
+Separate/fused median ratios: 1.45x GPU, 1.05x wall
+
+1 token(s), 128 epilogue(s) per command buffer, 31 samples per variant
+Metal device: Apple M4 Pro
+Maximum absolute error: 6.860e-6 vs CPU, 3.815e-6 across GPU variants
+   fused: GPU    4.691 us [4.571, 4.854 IQR], wall    6.257 us
+separate: GPU    8.891 us [7.063, 9.229 IQR], wall   10.779 us
+Separate/fused median ratios: 1.90x GPU, 1.72x wall
+
+32 token(s), 32 epilogue(s) per command buffer, 31 samples per variant
+Metal device: Apple M4 Pro
+Maximum absolute error: 8.621e-6 vs CPU, 3.815e-6 across GPU variants
+   fused: GPU   22.684 us [21.268, 22.793 IQR], wall   26.573 us
+separate: GPU   30.027 us [28.805, 32.340 IQR], wall   34.697 us
+Separate/fused median ratios: 1.32x GPU, 1.31x wall
+
+256 token(s), 8 epilogue(s) per command buffer, 31 samples per variant
+Metal device: Apple M4 Pro
+Maximum absolute error: 8.988e-6 vs CPU, 3.815e-6 across GPU variants
+   fused: GPU  237.557 us [233.510, 241.521 IQR], wall  256.115 us
+separate: GPU  396.208 us [390.385, 401.078 IQR], wall  414.656 us
+Separate/fused median ratios: 1.67x GPU, 1.62x wall

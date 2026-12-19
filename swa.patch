@@ -1,0 +1,16 @@
+diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
+index 8ce8e01..0ff255c 100644
+--- a/src/llama-kv-cache-iswa.cpp
++++ b/src/llama-kv-cache-iswa.cpp
+@@ -99,8 +99,10 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+ 
+     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
+ 
++    // Meta Glimmer preserves local attention in F16 when the global cache uses Q4_1.
++    const bool mixed = model.arch == LLM_ARCH_MUSE_GLIMMER && type_k == GGML_TYPE_Q4_1 && type_v == GGML_TYPE_Q4_1;
+     kv_swa = std::make_unique<llama_kv_cache>(
+-            model, no_alloc, hparams, type_k, type_v,
++            model, no_alloc, hparams, mixed ? GGML_TYPE_F16 : type_k, mixed ? GGML_TYPE_F16 : type_v,
+             v_trans, offload, unified, size_swa, n_seq_max,
+             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
+ }

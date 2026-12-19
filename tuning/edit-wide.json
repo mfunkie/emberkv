@@ -1,0 +1,24 @@
+{
+  "mode": "wide",
+  "seconds": 3.8828957499936223,
+  "correct": true,
+  "usage": {
+    "completion_tokens": 170,
+    "prompt_tokens": 244,
+    "prompt_tokens_details": {
+      "cached_tokens": 149
+    },
+    "timings": {
+      "accepted": 152,
+      "decode_tok_s": 54.59561261845626,
+      "drafted": 222,
+      "lookup_accepted": 87,
+      "lookups": 4,
+      "prefill_tok_s": 120.86348691795882,
+      "short_blocks": 0,
+      "ttft_ms": 786.793875
+    },
+    "total_tokens": 414
+  },
+  "answer": "def team_hours(rows):\n    totals = {}\n    for row in rows:\n        key = row[\"team\"]\n        totals[key] = totals.get(key, 0) + row[\"hours\"]\n    return sorted(totals.items(), key=lambda item: item[1], reverse=True)"
+}

@@ -1,0 +1,2 @@
+{"case": "warmup", "prompt": 164, "cached": 0, "generated": 29, "seconds": 2.784, "accepted": 23, "decode_tok_s": 27.934700319423218, "drafted": 42, "lookup_accepted": 0, "lookups": 0, "prefill_tok_s": 92.75059594534244, "short_blocks": 0, "ttft_ms": 1780.447375, "answer": "37"}
+{"case": "edit", "prompt": 408, "cached": 149, "generated": 256, "seconds": 7.872, "accepted": 217, "decode_tok_s": 45.75760120385902, "drafted": 262, "lookup_accepted": 0, "lookups": 0, "prefill_tok_s": 112.71616600781572, "short_blocks": 0, "ttft_ms": 2298.86925}

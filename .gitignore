@@ -1,0 +1,12 @@
+/vendor/
+/target/
+/weights/
+/cache/
+*.log
+*.out
+__pycache__/
+
+/tuning/original
+/tuning/pre-kv
+/tuning/*.orig
+/tuning/*.txt

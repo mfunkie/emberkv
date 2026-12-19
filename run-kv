@@ -1,0 +1,8 @@
+#!/bin/bash
+set -eu
+root="$(cd "$(dirname "$0")" && pwd)"
+export PERSIST_KV=1
+if [[ ${1:-} == pack || ${1:-} == ask-file ]] && [[ ${2:-} != /* && -n ${2:-} ]]; then
+    set -- "$1" "$PWD/$2" "${@:3}"
+fi
+exec "$root/run-reuse" "$@"

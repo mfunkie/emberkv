@@ -1,0 +1,5 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")"
+export LOOKUP=1 LOOKUP_LIMIT=31 ADAPT=0 GGML_METAL_Q4_K_PACKED_MMA=1
+exec ./run-1m "$@"

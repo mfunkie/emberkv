@@ -1,0 +1,134 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index a8eb89f..f93d42a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -7,6 +7,7 @@
+ #include "ggml-impl.h"
+ 
+ #include <cassert>
++#include <cstdlib>
+ #include <memory>
+ #include <string>
+ #include <unordered_map>
+@@ -949,10 +950,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
+ 
+     GGML_ASSERT(ne12 <= INT16_MAX && r2 <= INT16_MAX && r3 <= INT16_MAX);
+ 
++    const ggml_tensor * src0 = op->src[0];
++    const bool q4_k_packed = tsrc0 == GGML_TYPE_Q4_K && tsrc1 == GGML_TYPE_F32 && rt == 1 &&
++        op->src[1]->ne[1] >= 3 && op->src[1]->ne[1] <= 8 &&
++        ((uintptr_t) src0->data | src0->nb[1] | src0->nb[2] | src0->nb[3]) % 8 == 0 &&
++        std::getenv("GGML_METAL_Q4_K_PACKED_MMA") != nullptr;
++
+     // the specialized kernels unroll over a compile-time row length
+-    const int ne00 = ggml_metal_mul_mv_mma_kind(tsrc0, rt) != GGML_METAL_MMA_KIND_GEN ? op->src[0]->ne[0] : 0;
++    const int ne00 = q4_k_packed || ggml_metal_mul_mv_mma_kind(tsrc0, rt) != GGML_METAL_MMA_KIND_GEN ? src0->ne[0] : 0;
+ 
+-    snprintf(base, 256, "kernel_mul_mv_mma_%s_%s_nt%d_rt%d", ggml_type_name(tsrc0), ggml_type_name(tsrc1), nt, rt);
++    snprintf(base, 256, "kernel_mul_mv_mma_%s_%s%s_nt%d_rt%d", ggml_type_name(tsrc0), ggml_type_name(tsrc1),
++        q4_k_packed ? "_packed" : "", nt, rt);
+     snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_ne00=%d_add=%d", base, nsg, ne12, r2, r3, ne00, add);
+ 
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv_mma.metal b/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
+index 623de66..d69cdd6 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
+@@ -649,6 +649,97 @@ template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt1_rt2")]] kernel mul_mv_mma_t
+ template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt2_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q5_K_f32<2, 2>;
+ template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt4_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q5_K_f32<4, 2>;
+ 
++// One Q4_K byte holds the quants of two 32-weight sub-blocks. Multiply each
++// sub-block's quants first, then apply its scale and subtract its minimum times the input sum.
++template<short NT>
++kernel void kernel_mul_mv_mma_q4_K_packed_f32(
++        constant ggml_metal_kargs_mul_mv_ext & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        device const char * src2,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    constexpr short pairs_per_block = QK_K/64;
++    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, 1>(args, tgpig, tiisg);
++
++    device const block_q4_K * rows[NT];
++    FOR_UNROLL (short t = 0; t < NT; ++t) {
++        rows[t] = (device const block_q4_K *) mul_mv_mma_src0_row(tile, args, src0, t);
++    }
++
++    device const float2 * activations[2];
++    FOR_UNROLL (short e = 0; e < 2; ++e) {
++        // Match the Q5_K MMA fragment order within each 32-weight sub-block.
++        const short k = 8*(tile.fm/2) + 2*(tile.fm%2);
++        activations[e] = (device const float2 *) (mul_mv_mma_src1_row(tile, args, src1, 0, e) + k);
++    }
++
++    float acc[1][NT][2] = {};
++    const int np = FC_mul_mv_mma_ne00/64;
++
++    for (int ip = sgitg; ip < np; ip += FC_mul_mv_mma_nsg) {
++        const short pair = ip % pairs_per_block;
++        device const block_q4_K * blocks[NT];
++        uint2 quants[NT];
++        FOR_UNROLL (short t = 0; t < NT; ++t) {
++            blocks[t] = rows[t] + ip/pairs_per_block;
++            quants[t] = *((device const uint2 *) (blocks[t]->qs + 32*pair) + tile.fn/2);
++        }
++
++        FOR_UNROLL (short h = 0; h < 2; ++h) {
++            const int offset = 32*ip + 16*h;
++            const float2 a0 = activations[0][offset];
++            const float2 a1 = activations[0][offset + 2];
++            const float2 b0 = activations[1][offset];
++            const float2 b1 = activations[1][offset + 2];
++
++            float2 sums = float2(a0.x + a0.y + a1.x + a1.y, b0.x + b0.y + b1.x + b1.y);
++            sums += simd_shuffle_xor(sums, 2);
++            sums += simd_shuffle_xor(sums, 4);
++            sums += simd_shuffle_xor(sums, 16);
++
++            simdgroup_float8x8 products[NT];
++            FOR_UNROLL (short t = 0; t < NT; ++t) {
++                products[t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
++            }
++
++            FOR_UNROLL (short s = 0; s < 4; ++s) {
++                simdgroup_float8x8 mb;
++                mb.thread_elements()[0] = s < 2 ? a0[s % 2] : a1[s % 2];
++                mb.thread_elements()[1] = s < 2 ? b0[s % 2] : b1[s % 2];
++
++                FOR_UNROLL (short t = 0; t < NT; ++t) {
++                    const ushort2 word = as_type<ushort2>(quants[t][s/2]);
++                    const ushort2 q = (word >> (8*(s % 2) + 4*h)) & 0xF;
++                    const half2 values = mul_mv_mma_1024_plus(q) - mma_f16_1024;
++
++                    simdgroup_half8x8 ma;
++                    ma.thread_elements()[0] = values.x;
++                    ma.thread_elements()[1] = values.y;
++                    simdgroup_multiply_accumulate(products[t], ma, mb, products[t]);
++                }
++            }
++
++            FOR_UNROLL (short t = 0; t < NT; ++t) {
++                const uchar2 scale_min = get_scale_min_k4_just2(2*pair, h, blocks[t]->scales);
++                const float scale = float(blocks[t]->d)*scale_min.x;
++                const float minimum = float(blocks[t]->dmin)*scale_min.y;
++                acc[0][t][0] = fma(scale, products[t].thread_elements()[0], fma(-minimum, sums.x, acc[0][t][0]));
++                acc[0][t][1] = fma(scale, products[t].thread_elements()[1], fma(-minimum, sums.y, acc[0][t][1]));
++            }
++        }
++    }
++
++    mul_mv_mma_store<NT, 1>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
++}
++
++template [[host_name("kernel_mul_mv_mma_q4_K_f32_packed_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q4_K_packed_f32<1>;
++template [[host_name("kernel_mul_mv_mma_q4_K_f32_packed_nt2_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q4_K_packed_f32<2>;
++template [[host_name("kernel_mul_mv_mma_q4_K_f32_packed_nt4_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q4_K_packed_f32<4>;
++
+ // few-row mat-mat for any type with a 16-weight dequantizer: a lane dequantizes 16 consecutive weights of a 64-weight chunk once for all src1 rows.
+ // MMA step s at MMA-k index j reads chunk weight 16*(j/2) + 8*(j%2) + s.
+ template<short NT, short RT, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread float4x4 &)>

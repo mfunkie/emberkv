@@ -1,0 +1,7 @@
+{"case": "warmup", "prompt": 164, "cached": 149, "generated": 29, "seconds": 1.124, "accepted": 23, "decode_tok_s": 32.41697803241602, "drafted": 42, "prefill_tok_s": 58.19706471231922, "ttft_ms": 258.2775, "answer": "37"}
+{"case": "logging", "prompt": 626, "cached": 149, "generated": 192, "seconds": 11.427, "accepted": 139, "decode_tok_s": 25.03255406330242, "drafted": 364, "prefill_tok_s": 125.68429350457576, "ttft_ms": 3796.043084}
+{"case": "retry", "prompt": 626, "cached": 151, "generated": 192, "seconds": 11.573, "accepted": 139, "decode_tok_s": 24.558205438067436, "drafted": 348, "prefill_tok_s": 125.20688516836861, "ttft_ms": 3794.638667}
+{"case": "testing", "prompt": 626, "cached": 151, "generated": 192, "seconds": 11.928, "accepted": 136, "decode_tok_s": 23.488293385448035, "drafted": 381, "prefill_tok_s": 125.18806624333114, "ttft_ms": 3795.218125}
+{"case": "scaling", "prompt": 2418, "cached": 151, "generated": 192, "seconds": 29.225, "accepted": 131, "decode_tok_s": 19.63665564264853, "drafted": 400, "prefill_tok_s": 116.28347474020586, "ttft_ms": 19497.248458000002}
+{"case": "chat0", "prompt": 940, "cached": 0, "generated": 42, "seconds": 9.649, "accepted": 31, "decode_tok_s": 26.715393668123816, "drafted": 70, "prefill_tok_s": 115.92308022669498, "ttft_ms": 8113.53825, "answer": "41"}
+{"case": "chat1", "prompt": 940, "cached": 939, "generated": 42, "seconds": 1.562, "accepted": 31, "decode_tok_s": 27.463253582275485, "drafted": 70, "prefill_tok_s": 14.920733676944899, "ttft_ms": 68.186166, "answer": "41"}
