@@ -1,0 +1,4 @@
+#!/bin/bash
+set -eu
+export PERSIST_KV=1 DRAFT="${DRAFT:-7}" LOOKUP="${LOOKUP:-1}" CONTEXT="${CONTEXT:-1048560}"
+exec "$(dirname "$0")/run-native" "$@"

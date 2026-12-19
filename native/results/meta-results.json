@@ -1,0 +1,57 @@
+[
+  {
+    "case": "warmup",
+    "prompt": 164,
+    "cached": 0,
+    "generated": 42,
+    "seconds": 2.513,
+    "ttft_ms": 1816.2959580076858,
+    "prefill_tok_s": 90.83773997918487,
+    "decode_tok_s": 60.772065685921284,
+    "answer": "37"
+  },
+  {
+    "case": "logging",
+    "prompt": 626,
+    "cached": 149,
+    "generated": 128,
+    "seconds": 8.002,
+    "ttft_ms": 4204.5039999648,
+    "prefill_tok_s": 113.58551858456727,
+    "decode_tok_s": 33.74001473489706,
+    "answer": "## Review of Trial 0\n\nThe log contains 32 records, `job=0` through `job=31"
+  },
+  {
+    "case": "retry",
+    "prompt": 626,
+    "cached": 151,
+    "generated": 128,
+    "seconds": 8.932,
+    "ttft_ms": 5034.115832997486,
+    "prefill_tok_s": 94.42209898536994,
+    "decode_tok_s": 32.863859408409446,
+    "answer": "Here is a review of the provided job log, followed by a complete, production-oriented Pyth"
+  },
+  {
+    "case": "testing",
+    "prompt": 626,
+    "cached": 151,
+    "generated": 128,
+    "seconds": 8.271,
+    "ttft_ms": 4233.6842909571715,
+    "prefill_tok_s": 112.26304815682983,
+    "decode_tok_s": 31.72580968975628,
+    "answer": ""
+  },
+  {
+    "case": "recall",
+    "prompt": 363,
+    "cached": 149,
+    "generated": 70,
+    "seconds": 3.585,
+    "ttft_ms": 2084.050417004619,
+    "prefill_tok_s": 102.80513910400036,
+    "decode_tok_s": 46.727880189715194,
+    "answer": "WILLOW"
+  }
+]

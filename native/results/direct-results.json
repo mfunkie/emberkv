@@ -1,0 +1,57 @@
+[
+  {
+    "case": "warmup",
+    "prompt": 164,
+    "cached": 0,
+    "generated": 29,
+    "seconds": 5.254,
+    "decode_tok_s": 12.42442616483193,
+    "prefill_tok_s": 54.68450520796972,
+    "ttft_ms": 3000.228917,
+    "answer": "37"
+  },
+  {
+    "case": "logging",
+    "prompt": 626,
+    "cached": 149,
+    "generated": 128,
+    "seconds": 15.547,
+    "decode_tok_s": 11.935086662007185,
+    "prefill_tok_s": 97.25667531166437,
+    "ttft_ms": 4905.326167,
+    "answer": "## Review of Trial 0 Job Log\n\nThe log contains 32 records, `job=0` through `job=31`, each "
+  },
+  {
+    "case": "retry",
+    "prompt": 626,
+    "cached": 151,
+    "generated": 128,
+    "seconds": 15.58,
+    "decode_tok_s": 11.894585639641,
+    "prefill_tok_s": 96.91570775211721,
+    "ttft_ms": 4901.916375,
+    "answer": "### 1. Review of the Job Log\n\nThe log contains"
+  },
+  {
+    "case": "testing",
+    "prompt": 626,
+    "cached": 151,
+    "generated": 128,
+    "seconds": 15.682,
+    "decode_tok_s": 11.797397944135346,
+    "prefill_tok_s": 96.62551574591178,
+    "ttft_ms": 4916.599042,
+    "answer": ""
+  },
+  {
+    "case": "recall",
+    "prompt": 363,
+    "cached": 149,
+    "generated": 58,
+    "seconds": 7.113,
+    "decode_tok_s": 12.069154668202131,
+    "prefill_tok_s": 89.57667279581935,
+    "ttft_ms": 2389.669958,
+    "answer": "WILLOW"
+  }
+]

@@ -1,5 +1,7 @@
 # EmberKV
 
+This branch also includes [EmberKV Native](native/README.md), a standalone Rust and Metal backend. See the [side-by-side benchmark](native/RESULTS.md).
+
 **A local inference engine for Meta Muse Glimmer 1.5 on Apple Silicon.**
 
 EmberKV saves the model state for a prompt prefix to disk. After a restart, it can reuse that state for a new question about the same document. Pi can also reuse its system instructions and tool definitions across sessions.

@@ -1,0 +1,224 @@
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+enum { head_dim = 128, q_heads = 32, kv_heads = 2, batches = 4 };
+enum { q_width = q_heads * head_dim, kv_width = kv_heads * head_dim, max_tokens = 4100 };
+
+static float sample(uint32_t index, uint32_t seed) {
+    uint32_t bits = (index + seed) * 2654435761u;
+    bits = (bits ^ (bits >> 15)) * 2246822519u;
+    return (float)(bits & 65535u) / 32768.0f - 1.0f;
+}
+
+static id<MTLBuffer> new_buffer(id<MTLDevice> device, size_t bytes) {
+    id<MTLBuffer> buffer = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (buffer == nil) {
+        fprintf(stderr, "Metal buffer allocation failed\n");
+        exit(1);
+    }
+    return buffer;
+}
+
+static id<MTLComputePipelineState> pipeline(id<MTLDevice> device, id<MTLLibrary> library, NSString *symbol) {
+    NSError *error = nil;
+    id<MTLFunction> fn = [library newFunctionWithName:symbol];
+    id<MTLComputePipelineState> state = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+    if (state == nil) {
+        fprintf(stderr, "Pipeline %s failed: %s\n", symbol.UTF8String, error.localizedDescription.UTF8String);
+        exit(1);
+    }
+    return state;
+}
+
+static void reference_norm(float *values, const float *weight, unsigned position, BOOL rope) {
+    float sum = 0;
+    for (unsigned d = 0; d < head_dim; ++d) {
+        sum += values[d] * values[d];
+    }
+    const float multiplier = 1.0f / sqrtf(sum / head_dim + 1e-5f);
+    for (unsigned d = 0; d < head_dim; ++d) {
+        values[d] = values[d] * multiplier * weight[d];
+    }
+    if (!rope) {
+        return;
+    }
+    for (unsigned d = 0; d < head_dim; d += 2) {
+        const float angle = position * powf(500000.0f, -((float)d / head_dim));
+        const float sine = sinf(angle), cosine = cosf(angle);
+        const float a = values[d], b = values[d + 1];
+        values[d] = a * cosine - b * sine;
+        values[d + 1] = a * sine + b * cosine;
+    }
+}
+
+static float reference_attention_error(
+    const float *result, const float *queries, const float *gate,
+    const _Float16 *keys, const _Float16 *values,
+    unsigned position, unsigned window, BOOL use_gate
+) {
+    float max_error = 0;
+    for (unsigned row = 0; row < batches; ++row) {
+        const unsigned end = position + row + 1;
+        const unsigned start = window > 0 && end > window ? end - window : 0;
+        for (unsigned head = 0; head < q_heads; ++head) {
+            const unsigned kv_head = head / (q_heads / kv_heads);
+            const unsigned query_offset = row * q_width + head * head_dim;
+            float scores[max_tokens], maximum = -INFINITY, denominator = 0;
+            float output[head_dim] = {0};
+
+            for (unsigned key = start; key < end; ++key) {
+                const unsigned kv_offset = key * kv_width + kv_head * head_dim;
+                float dot = 0;
+                for (unsigned d = 0; d < head_dim; ++d) {
+                    dot += queries[query_offset + d] * keys[kv_offset + d];
+                }
+                scores[key] = dot / sqrtf(head_dim);
+                maximum = fmaxf(maximum, scores[key]);
+            }
+            for (unsigned key = start; key < end; ++key) {
+                const unsigned kv_offset = key * kv_width + kv_head * head_dim;
+                const float p = expf(scores[key] - maximum);
+                denominator += p;
+                for (unsigned d = 0; d < head_dim; ++d) {
+                    output[d] += p * values[kv_offset + d];
+                }
+            }
+            for (unsigned d = 0; d < head_dim; ++d) {
+                float expected = output[d] / denominator;
+                if (use_gate) {
+                    expected /= 1.0f + expf(-gate[query_offset + d]);
+                }
+                const float actual = result[query_offset + d];
+                if (!isfinite(actual)) {
+                    return INFINITY;
+                }
+                max_error = fmaxf(max_error, fabsf(expected - actual));
+            }
+        }
+    }
+    return max_error;
+}
+
+static BOOL check(
+    id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> library,
+    unsigned position, unsigned window, BOOL use_gate, BOOL rope
+) {
+    id<MTLBuffer> q = new_buffer(device, batches * q_width * sizeof(float));
+    id<MTLBuffer> k = new_buffer(device, batches * kv_width * sizeof(float));
+    id<MTLBuffer> v = new_buffer(device, batches * kv_width * sizeof(float));
+    id<MTLBuffer> norm = new_buffer(device, head_dim * sizeof(float));
+    id<MTLBuffer> gate = new_buffer(device, q.length);
+    id<MTLBuffer> result = new_buffer(device, q.length);
+    id<MTLBuffer> kc = new_buffer(device, max_tokens * kv_width * sizeof(_Float16));
+    id<MTLBuffer> vc = new_buffer(device, kc.length);
+    float expected_q[batches * q_width], expected_k[batches * kv_width], weight[head_dim];
+    static _Float16 expected_kc[max_tokens * kv_width], expected_vc[max_tokens * kv_width];
+
+    for (unsigned i = 0; i < head_dim; ++i) {
+        ((float *)norm.contents)[i] = weight[i] = 1.0f + sample(i, 1) / 2.0f;
+    }
+    for (unsigned i = 0; i < batches * q_width; ++i) {
+        ((float *)q.contents)[i] = expected_q[i] = sample(i, 2);
+        ((float *)gate.contents)[i] = sample(i, 3);
+    }
+    for (unsigned i = 0; i < batches * kv_width; ++i) {
+        ((float *)k.contents)[i] = expected_k[i] = sample(i, 4);
+        ((float *)v.contents)[i] = sample(i, 5);
+    }
+    for (unsigned i = 0; i < position * kv_width; ++i) {
+        ((_Float16 *)kc.contents)[i] = expected_kc[i] = (_Float16)sample(i, 6);
+        ((_Float16 *)vc.contents)[i] = expected_vc[i] = (_Float16)sample(i, 7);
+    }
+    for (unsigned row = 0; row < batches; ++row) {
+        for (unsigned head = 0; head < q_heads; ++head) {
+            reference_norm(expected_q + row * q_width + head * head_dim, weight, position + row, rope);
+        }
+        for (unsigned head = 0; head < kv_heads; ++head) {
+            reference_norm(expected_k + row * kv_width + head * head_dim, weight, position + row, rope);
+        }
+    }
+    for (unsigned i = 0; i < batches * kv_width; ++i) {
+        expected_kc[position * kv_width + i] = (_Float16)expected_k[i];
+        expected_vc[position * kv_width + i] = (_Float16)((float *)v.contents)[i];
+    }
+
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> compute = [command computeCommandEncoder];
+    [compute setComputePipelineState:pipeline(device, library, @"glimmer_qk_norm")];
+    uint32_t q_params[4] = {q_heads, batches, position, rope};
+    [compute setBuffer:q offset:0 atIndex:0];
+    [compute setBuffer:norm offset:0 atIndex:1];
+    [compute setBytes:q_params length:sizeof(q_params) atIndex:2];
+    [compute dispatchThreadgroups:MTLSizeMake(q_heads, batches, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    uint32_t k_params[4] = {kv_heads, batches, position, rope};
+    [compute setBuffer:k offset:0 atIndex:0];
+    [compute setBytes:k_params length:sizeof(k_params) atIndex:2];
+    [compute dispatchThreadgroups:MTLSizeMake(kv_heads, batches, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+    [compute setComputePipelineState:pipeline(device, library, @"glimmer_write_kv")];
+    [compute setBuffer:k offset:0 atIndex:0];
+    [compute setBuffer:v offset:0 atIndex:1];
+    [compute setBuffer:kc offset:0 atIndex:2];
+    [compute setBuffer:vc offset:0 atIndex:3];
+    uint32_t kv_params[4] = {batches, position, window != 0, 0};
+    [compute setBytes:kv_params length:sizeof(kv_params) atIndex:4];
+    [compute dispatchThreads:MTLSizeMake(batches * kv_width, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    [compute setComputePipelineState:pipeline(device, library, @"glimmer_attention")];
+    [compute setBuffer:q offset:0 atIndex:0];
+    [compute setBuffer:kc offset:0 atIndex:1];
+    [compute setBuffer:vc offset:0 atIndex:2];
+    [compute setBuffer:gate offset:0 atIndex:3];
+    [compute setBuffer:result offset:0 atIndex:4];
+    uint32_t attention_params[4] = {batches, position, window, use_gate};
+    [compute setBytes:attention_params length:sizeof(attention_params) atIndex:5];
+    [compute dispatchThreadgroups:MTLSizeMake(q_heads, batches, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [compute endEncoding];
+    [command commit];
+    [command waitUntilCompleted];
+
+    if (command.status != MTLCommandBufferStatusCompleted) {
+        fprintf(stderr, "GPU command failed: %s\n", command.error.localizedDescription.UTF8String);
+        return NO;
+    }
+    float q_error = 0, k_error = 0, value_error = 0;
+    for (unsigned i = 0; i < batches * q_width; ++i) {
+        const float actual = ((float *)q.contents)[i];
+        q_error = fmaxf(q_error, isfinite(actual) ? fabsf(actual - expected_q[i]) : INFINITY);
+    }
+    for (unsigned i = position * kv_width; i < (position + batches) * kv_width; ++i) {
+        const unsigned physical = window ? i % (4096 * kv_width) : i;
+        const float actual_key = ((_Float16 *)kc.contents)[physical];
+        const float actual_value = ((_Float16 *)vc.contents)[physical];
+        k_error = fmaxf(k_error, isfinite(actual_key) ? fabsf(actual_key - expected_kc[i]) : INFINITY);
+        value_error = fmaxf(value_error, isfinite(actual_value) ? fabsf(actual_value - expected_vc[i]) : INFINITY);
+    }
+    const float attention_error = reference_attention_error(
+        result.contents, expected_q, gate.contents, expected_kc, expected_vc, position, window, use_gate
+    );
+    printf("position=%u window=%u gate=%d rope=%d max_abs_error query=%g key=%g value=%g attention=%g\n",
+           position, window, use_gate, rope, q_error, k_error, value_error, attention_error);
+    return q_error < 1e-4f && k_error < 0.0025f && value_error == 0 && attention_error < 0.001f;
+}
+
+int main(void) {
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        NSError *error = nil;
+        NSString *source = [NSString stringWithContentsOfFile:@"native/src/attention.metal" encoding:NSUTF8StringEncoding error:&error];
+        id<MTLLibrary> library = source ? [device newLibraryWithSource:source options:nil error:&error] : nil;
+        if (library == nil) {
+            fprintf(stderr, "Metal library failed: %s\n", error.localizedDescription.UTF8String);
+            return 1;
+        }
+        BOOL full = check(device, queue, library, 0, 0, NO, NO);
+        BOOL gated = check(device, queue, library, 193, 0, YES, YES);
+        BOOL window = check(device, queue, library, 81, 7, NO, YES);
+        BOOL wrap = check(device, queue, library, 4094, 2048, YES, NO);
+        return full && gated && window && wrap ? 0 : 1;
+    }
+}

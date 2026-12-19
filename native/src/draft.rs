@@ -1,0 +1,577 @@
+//! DFlash2 decoder for the Muse Glimmer 1.5 draft checkpoint.
+use crate::{
+    gguf::{Gguf, Value},
+    gpu::{Gpu, Model, BATCH, D, FF, VOC},
+};
+use anyhow::{ensure, Context, Result};
+use metal::{Buffer, ComputeCommandEncoderRef};
+use std::path::Path;
+
+const KV_WIDTH: usize = 1024;
+const Q_WIDTH: usize = 4096;
+const FEATURES: usize = 5 * D;
+const FILTERS: usize = 1664;
+const BLOCK: usize = 16;
+const TOP_K: usize = 16;
+const RANK: usize = 256;
+const MASK: u32 = 201818;
+const F32: u32 = 0;
+const Q4K: u32 = 12;
+const BF16: u32 = 30;
+
+pub struct DraftLayer {
+    // Proposal rows are transient. Persist only the committed prefix.
+    pub key: Buffer,
+    pub val: Buffer,
+    attention_norm: Buffer,
+    query: Buffer,
+    key_weight: Buffer,
+    value_weight: Buffer,
+    query_norm: Buffer,
+    key_norm: Buffer,
+    output: Buffer,
+    ffn_norm: Buffer,
+    ffn_gate: Buffer,
+    ffn_up: Buffer,
+    ffn_down: Buffer,
+    attention_base: Buffer,
+    attention_filter: Buffer,
+    ffn_base: Buffer,
+    ffn_filter: Buffer,
+}
+
+pub struct Draft {
+    pub layers: Vec<DraftLayer>,
+    cap: usize,
+    merge: Buffer,
+    encoder_norm: Buffer,
+    output_norm: Buffer,
+    selector_hidden: Buffer,
+    selector_predecessor: Buffer,
+    selector_successor: Buffer,
+    ids: Buffer,
+    hidden: Buffer,
+    normalized: Buffer,
+    mixed: Buffer,
+    convolved: Buffer,
+    coeffs: Buffer,
+    key: Buffer,
+    value: Buffer,
+    query: Buffer,
+    attention: Buffer,
+    gate: Buffer,
+    up: Buffer,
+    logits: Buffer,
+    selector: Buffer,
+}
+
+impl Draft {
+    pub fn new(gpu: &Gpu, cap: usize) -> Result<Self> {
+        let path = Path::new(crate::DRAFT_PATH);
+        let model = Gguf::open(path)?;
+        let meta = &model.meta;
+        ensure!(
+            meta.get("general.architecture").and_then(Value::as_str) == Some("dflash"),
+            "Expected a DFlash2 GGUF checkpoint"
+        );
+        for (key, value) in [
+            ("dflash.block_count", 5),
+            ("dflash.embedding_length", D as u64),
+            ("dflash.feed_forward_length", FF as u64),
+            ("dflash.attention.head_count", 32),
+            ("dflash.attention.head_count_kv", 8),
+            ("dflash.block_size", BLOCK as u64),
+            ("dflash.conv_kernel_size", 2),
+            ("dflash.conv_group_size", 16),
+            ("dflash.selector_rank", RANK as u64),
+            ("dflash.selector_top_k", TOP_K as u64),
+            ("dflash.attention.sliding_window", 2048),
+            ("tokenizer.ggml.mask_token_id", MASK as u64),
+        ] {
+            ensure!(
+                meta.get(key).and_then(Value::as_u64) == Some(value),
+                "Unexpected draft metadata {key}"
+            );
+        }
+        ensure!(
+            meta.get("dflash.attention.causal").and_then(Value::as_bool) == Some(false),
+            "Expected noncausal noise block"
+        );
+        let layer_ids = meta
+            .get("dflash.target_layers")
+            .and_then(Value::as_array)
+            .context("Missing draft feature taps")?;
+        ensure!(
+            layer_ids == [2, 14, 26, 38, 50].map(Value::I64),
+            "Unexpected draft feature taps"
+        );
+
+        let mut layers = Vec::new();
+        for layer in 0..5 {
+            let upload = |name, dimensions: &[usize], kind| {
+                gpu.upload(&model, &format!("blk.{layer}.{name}"), dimensions, kind)
+            };
+            layers.push(DraftLayer {
+                key: gpu.alloc(cap.min(4096) * KV_WIDTH * 2),
+                val: gpu.alloc(cap.min(4096) * KV_WIDTH * 2),
+                attention_norm: upload("attn_norm.weight", &[D], F32)?,
+                query: upload("attn_q.weight", &[D, Q_WIDTH], Q4K)?,
+                key_weight: upload("attn_k.weight", &[D, KV_WIDTH], Q4K)?,
+                value_weight: upload("attn_v.weight", &[D, KV_WIDTH], Q4K)?,
+                query_norm: upload("attn_q_norm.weight", &[128], F32)?,
+                key_norm: upload("attn_k_norm.weight", &[128], F32)?,
+                output: upload("attn_output.weight", &[Q_WIDTH, D], Q4K)?,
+                ffn_norm: upload("ffn_norm.weight", &[D], F32)?,
+                ffn_gate: upload("ffn_gate.weight", &[D, FF], Q4K)?,
+                ffn_up: upload("ffn_up.weight", &[D, FF], Q4K)?,
+                ffn_down: upload("ffn_down.weight", &[FF, D], Q4K)?,
+                attention_base: upload("attn_conv_base", &[D, 2, 2], F32)?,
+                attention_filter: upload("attn_conv_proj.weight", &[D, FILTERS], BF16)?,
+                ffn_base: upload("ffn_conv_base", &[D, 2, 2], F32)?,
+                ffn_filter: upload("ffn_conv_proj.weight", &[D, FILTERS], BF16)?,
+            });
+        }
+        let work = |width| gpu.alloc(BATCH * width * 4);
+        Ok(Self {
+            layers,
+            cap,
+            merge: gpu.upload(&model, "fc.weight", &[FEATURES, D], Q4K)?,
+            encoder_norm: gpu.upload(&model, "enc.output_norm.weight", &[D], F32)?,
+            output_norm: gpu.upload(&model, "output_norm.weight", &[D], F32)?,
+            selector_hidden: gpu.upload(&model, "selector_hidden.weight", &[D, RANK], BF16)?,
+            selector_predecessor: gpu.upload(
+                &model,
+                "selector_predecessor.weight",
+                &[RANK, VOC],
+                BF16,
+            )?,
+            selector_successor: gpu.upload(
+                &model,
+                "selector_successor.weight",
+                &[RANK, VOC],
+                BF16,
+            )?,
+            ids: work(1),
+            hidden: work(D),
+            normalized: work(D),
+            mixed: work(D),
+            convolved: work(D),
+            coeffs: work(FILTERS),
+            key: work(KV_WIDTH),
+            value: work(KV_WIDTH),
+            query: work(Q_WIDTH),
+            attention: work(Q_WIDTH),
+            gate: work(FF),
+            up: work(FF),
+            logits: gpu.alloc(BLOCK * VOC * 4),
+            selector: gpu.alloc(BLOCK * RANK * 4),
+        })
+    }
+
+    fn write_kv(
+        &self,
+        gpu: &Gpu,
+        encoder: &ComputeCommandEncoderRef,
+        layer: &DraftLayer,
+        pos: usize,
+        n: usize,
+    ) {
+        gpu.run(
+            encoder,
+            "draft_qk_norm",
+            &[&self.key, &layer.key_norm],
+            [8, n, pos, 0],
+            (8, n, 32),
+        );
+        gpu.run(
+            encoder,
+            "draft_write_kv",
+            &[&self.key, &self.value, &layer.key, &layer.val],
+            [n, pos, 0, 0],
+            (n * (KV_WIDTH / 256), 1, 256),
+        );
+    }
+
+    /// Project the committed target residuals into each draft layer's cache.
+    pub fn inject(
+        &self,
+        gpu: &Gpu,
+        encoder: &ComputeCommandEncoderRef,
+        features: &Buffer,
+        pos: usize,
+        n: usize,
+    ) {
+        gpu.mm(
+            encoder,
+            [&self.merge, features, &self.mixed],
+            FEATURES,
+            D,
+            n,
+        );
+        rms(
+            gpu,
+            encoder,
+            &self.mixed,
+            &self.encoder_norm,
+            &self.normalized,
+            n,
+        );
+        for layer in &self.layers {
+            gpu.mm(
+                encoder,
+                [&layer.key_weight, &self.normalized, &self.key],
+                D,
+                KV_WIDTH,
+                n,
+            );
+            gpu.mm(
+                encoder,
+                [&layer.value_weight, &self.normalized, &self.value],
+                D,
+                KV_WIDTH,
+                n,
+            );
+            self.write_kv(gpu, encoder, layer, pos, n);
+        }
+    }
+
+    pub fn propose(&self, model: &Model, pos: usize, last: u32, count: usize) -> Result<Vec<u32>> {
+        let count = count.min(BLOCK - 1).min(self.cap.saturating_sub(pos + 1));
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        ensure!((last as usize) < VOC, "Invalid draft anchor token");
+        let n = count + 1;
+        let mut ids = [MASK; BLOCK];
+        ids[0] = last;
+        objc::rc::autoreleasepool(|| {
+            let gpu = &model.gpu;
+            unsafe { std::ptr::copy_nonoverlapping(ids.as_ptr(), self.ids.contents().cast(), n) };
+            let command = gpu.queue.new_command_buffer();
+            let encoder = command.new_compute_command_encoder();
+            gpu.run(
+                encoder,
+                "q4k_embed",
+                &[&model.embed, &self.ids, &self.hidden],
+                [D, VOC, n, 0],
+                (D / 256, n, 256),
+            );
+            for layer in &self.layers {
+                rms(
+                    gpu,
+                    encoder,
+                    &self.hidden,
+                    &layer.attention_norm,
+                    &self.normalized,
+                    n,
+                );
+                bf16_mm(
+                    gpu,
+                    encoder,
+                    [&layer.attention_filter, &self.normalized, &self.coeffs],
+                    FILTERS,
+                    n,
+                );
+                self.conv(gpu, encoder, &self.normalized, &layer.attention_base, 0, n);
+                gpu.mm(
+                    encoder,
+                    [&layer.query, &self.convolved, &self.query],
+                    D,
+                    Q_WIDTH,
+                    n,
+                );
+                gpu.mm(
+                    encoder,
+                    [&layer.key_weight, &self.convolved, &self.key],
+                    D,
+                    KV_WIDTH,
+                    n,
+                );
+                gpu.mm(
+                    encoder,
+                    [&layer.value_weight, &self.convolved, &self.value],
+                    D,
+                    KV_WIDTH,
+                    n,
+                );
+                gpu.run(
+                    encoder,
+                    "draft_qk_norm",
+                    &[&self.query, &layer.query_norm],
+                    [32, n, pos, 0],
+                    (32, n, 32),
+                );
+                self.write_kv(gpu, encoder, layer, pos, n);
+                gpu.run(
+                    encoder,
+                    "draft_attention",
+                    &[&self.query, &layer.key, &layer.val, &self.attention],
+                    [n, pos, 0, 0],
+                    (32, n, 128),
+                );
+                gpu.mm(
+                    encoder,
+                    [&layer.output, &self.attention, &self.mixed],
+                    Q_WIDTH,
+                    D,
+                    n,
+                );
+                self.conv(gpu, encoder, &self.mixed, &layer.attention_base, 1, n);
+                self.residual(gpu, encoder, n);
+
+                rms(
+                    gpu,
+                    encoder,
+                    &self.hidden,
+                    &layer.ffn_norm,
+                    &self.normalized,
+                    n,
+                );
+                bf16_mm(
+                    gpu,
+                    encoder,
+                    [&layer.ffn_filter, &self.normalized, &self.coeffs],
+                    FILTERS,
+                    n,
+                );
+                self.conv(gpu, encoder, &self.normalized, &layer.ffn_base, 0, n);
+                gpu.mm(
+                    encoder,
+                    [&layer.ffn_gate, &self.convolved, &self.gate],
+                    D,
+                    FF,
+                    n,
+                );
+                gpu.mm(
+                    encoder,
+                    [&layer.ffn_up, &self.convolved, &self.up],
+                    D,
+                    FF,
+                    n,
+                );
+                gpu.run(
+                    encoder,
+                    "swiglu",
+                    &[&self.gate, &self.up],
+                    [n * FF, 0, 0, 0],
+                    (n * FF / 256, 1, 256),
+                );
+                gpu.mm(
+                    encoder,
+                    [&layer.ffn_down, &self.gate, &self.mixed],
+                    FF,
+                    D,
+                    n,
+                );
+                self.conv(gpu, encoder, &self.mixed, &layer.ffn_base, 1, n);
+                self.residual(gpu, encoder, n);
+            }
+            rms(
+                gpu,
+                encoder,
+                &self.hidden,
+                &self.output_norm,
+                &self.normalized,
+                n,
+            );
+            gpu.mm(
+                encoder,
+                [&model.head, &self.normalized, &self.logits],
+                D,
+                VOC,
+                n,
+            );
+            bf16_mm(
+                gpu,
+                encoder,
+                [&self.selector_hidden, &self.normalized, &self.selector],
+                RANK,
+                n,
+            );
+            encoder.end_encoding();
+            Gpu::finish(command)?;
+            self.select(last as usize, n)
+        })
+    }
+
+    fn conv(
+        &self,
+        gpu: &Gpu,
+        encoder: &ComputeCommandEncoderRef,
+        source: &Buffer,
+        base: &Buffer,
+        side: usize,
+        n: usize,
+    ) {
+        gpu.run(
+            encoder,
+            "draft_conv",
+            &[source, &self.coeffs, base, &self.convolved],
+            [side, 0, 0, 0],
+            (n * D / 256, 1, 256),
+        );
+    }
+
+    fn residual(&self, gpu: &Gpu, encoder: &ComputeCommandEncoderRef, n: usize) {
+        gpu.run(
+            encoder,
+            "draft_add",
+            &[&self.convolved, &self.hidden],
+            [0; 4],
+            (n * D / 256, 1, 256),
+        );
+    }
+
+    fn select(&self, mut previous: usize, n: usize) -> Result<Vec<u32>> {
+        // Shared buffers can be read after the GPU command finishes.
+        let logits =
+            unsafe { std::slice::from_raw_parts(self.logits.contents().cast::<f32>(), n * VOC) };
+        let gates =
+            unsafe { std::slice::from_raw_parts(self.selector.contents().cast::<f32>(), n * RANK) };
+        let prev = unsafe {
+            std::slice::from_raw_parts(
+                self.selector_predecessor.contents().cast::<u16>(),
+                VOC * RANK,
+            )
+        };
+        let next = unsafe {
+            std::slice::from_raw_parts(self.selector_successor.contents().cast::<u16>(), VOC * RANK)
+        };
+
+        let mut result = Vec::with_capacity(n - 1);
+        for row in 1..n {
+            let candidates = top_k(&logits[row * VOC..][..VOC]);
+            let gate = &gates[row * RANK..][..RANK];
+            let predecessor = &prev[previous * RANK..][..RANK];
+            let condition: [f32; RANK] =
+                std::array::from_fn(|i| decode_bf16(predecessor[i]) * gate[i]);
+            let mut best = (0, f32::NEG_INFINITY);
+            for (candidate, unary) in candidates {
+                let successor = &next[candidate * RANK..][..RANK];
+                let transition: f32 = condition
+                    .iter()
+                    .zip(successor)
+                    .map(|(&c, &s)| c * decode_bf16(s))
+                    .sum();
+                let score = unary + transition;
+                if score > best.1 {
+                    best = (candidate, score);
+                }
+            }
+            ensure!(
+                best.1.is_finite(),
+                "Draft selector produced no finite score"
+            );
+            previous = best.0;
+            result.push(previous as u32);
+        }
+        Ok(result)
+    }
+}
+
+fn rms(
+    gpu: &Gpu,
+    encoder: &ComputeCommandEncoderRef,
+    input: &Buffer,
+    weight: &Buffer,
+    output: &Buffer,
+    n: usize,
+) {
+    gpu.run(
+        encoder,
+        "rms",
+        &[input, weight, output],
+        [D, 1, 0, 0],
+        (n, 1, 256),
+    );
+}
+
+fn bf16_mm(
+    gpu: &Gpu,
+    encoder: &ComputeCommandEncoderRef,
+    buffers: [&Buffer; 3],
+    m: usize,
+    n: usize,
+) {
+    gpu.run(
+        encoder,
+        "draft_bf16_mm",
+        &buffers,
+        [D, m, n, 0],
+        (m / 32, n.div_ceil(16), 128),
+    );
+}
+
+fn decode_bf16(bits: u16) -> f32 {
+    f32::from_bits(u32::from(bits) << 16)
+}
+
+fn top_k(scores: &[f32]) -> [(usize, f32); TOP_K] {
+    let mut best = [(0, f32::NEG_INFINITY); TOP_K];
+    for (id, &score) in scores.iter().enumerate() {
+        if score > best[TOP_K - 1].1 {
+            let index = best.partition_point(|&(_, value)| value >= score);
+            best.copy_within(index..TOP_K - 1, index + 1);
+            best[index] = (id, score);
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bf16_projection_matches_cpu() -> Result<()> {
+        const K: usize = 64;
+        const M: usize = 32;
+        const N: usize = 17;
+        let gpu = Gpu::new()?;
+        let weights = gpu.alloc(K * M * 2);
+        let input = gpu.alloc(K * N * 4);
+        let output = gpu.alloc(M * N * 4);
+        let w = unsafe { std::slice::from_raw_parts_mut(weights.contents().cast::<u16>(), K * M) };
+        let x = unsafe { std::slice::from_raw_parts_mut(input.contents().cast::<f32>(), K * N) };
+        for (i, value) in w.iter_mut().enumerate() {
+            let weight = ((i * 37 % 43) as f32 - 21.0) / 32.0;
+            *value = (weight.to_bits() >> 16) as u16;
+        }
+        for (i, value) in x.iter_mut().enumerate() {
+            *value = ((i * 23 % 47) as f32 - 23.0) / 32.0;
+        }
+        let command = gpu.queue.new_command_buffer();
+        let encoder = command.new_compute_command_encoder();
+        gpu.run(
+            encoder,
+            "draft_bf16_mm",
+            &[&weights, &input, &output],
+            [K, M, N, 0],
+            (M / 32, N.div_ceil(16), 128),
+        );
+        encoder.end_encoding();
+        Gpu::finish(command)?;
+        let y = unsafe { std::slice::from_raw_parts(output.contents().cast::<f32>(), M * N) };
+        for n in 0..N {
+            for m in 0..M {
+                let expected: f32 = x[n * K..][..K]
+                    .iter()
+                    .zip(&w[m * K..][..K])
+                    .map(|(&xi, &wi)| xi * decode_bf16(wi))
+                    .sum();
+                assert!((y[n * M + m] - expected).abs() < 1e-6);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn top_scores_preserve_order_on_ties() {
+        let mut scores = [0.0; 24];
+        scores[21] = 3.0;
+        scores[23] = 3.0;
+        scores[22] = 2.0;
+        let best = top_k(&scores);
+        assert_eq!(&best[..4], &[(21, 3.0), (23, 3.0), (22, 2.0), (0, 0.0)]);
+    }
+}
