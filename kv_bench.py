@@ -114,7 +114,7 @@ def request(cache, persist, messages):
 
 
 def main():
-    tokenizer_path, = (ENGINE.parent / ".venv").glob(
+    tokenizer_path, = (ENGINE / ".venv").glob(
         "lib/python*/site-packages/muse_inference/tokenizers/glimmer_1_5"
     )
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, local_files_only=True)

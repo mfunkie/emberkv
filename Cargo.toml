@@ -1,7 +1,10 @@
 [package]
-name="glimmer-rs"
+name="emberkv"
 version="0.1.0"
 edition="2021"
+license="MIT"
+description="Local Rust and Metal inference for Muse Glimmer with persistent KV reuse"
+repository="https://github.com/mfunkie/emberkv"
 [dependencies]
 anyhow="1"
 blake3="1"

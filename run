@@ -1,4 +1,4 @@
 #!/bin/bash
 set -eu
 cd "$(dirname "$0")"
-exec target/release/glimmer-rs "$@"
+exec target/release/emberkv "$@"

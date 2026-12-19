@@ -27,7 +27,7 @@ pub fn render_tools(messages: &Value, tools: &Value) -> Result<String> {
     }
     let mut env = Environment::new();
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-    let template=include_str!("../../.venv/lib/python3.12/site-packages/muse_inference/tokenizers/glimmer_1_5/chat_template.jinja")
+    let template=include_str!("../.venv/lib/python3.12/site-packages/muse_inference/tokenizers/glimmer_1_5/chat_template.jinja")
         .replace("{%- generation %}","").replace("{%- endgeneration %}","");
     Ok(env.render_str(&template,context!{
         messages=>messages, tools=>tools, add_generation_prompt=>true, bos_token=>"<|begin_of_text|>",

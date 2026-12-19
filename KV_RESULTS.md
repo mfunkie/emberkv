@@ -26,7 +26,7 @@ Stop other model servers first. Run these commands from the Rust engine director
 
 ```sh
 cargo build --release
-../.venv/bin/python -B kv_bench.py
+.venv/bin/python -B kv_bench.py
 ./kv-offline-test.sh
 ```
 
