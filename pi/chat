@@ -1,0 +1,3 @@
+#!/bin/bash
+set -eu
+exec pi --provider muse-inference --model glimmer_1_5 --thinking off "$@"

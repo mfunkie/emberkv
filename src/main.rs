@@ -153,10 +153,22 @@ impl Engine {
         &mut self,
         messages: &Value,
         limit: usize,
-        mut emit: impl FnMut(&str) -> Result<()>,
+        emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<Value> {
+        Ok(self
+            .generate_with_tools(messages, &Value::Null, limit, emit)?
+            .0)
+    }
+    pub fn generate_with_tools(
+        &mut self,
+        messages: &Value,
+        tools: &Value,
+        limit: usize,
+        mut emit: impl FnMut(&str) -> Result<()>,
+    ) -> Result<(Value, Vec<Value>)> {
         let start = Instant::now();
-        let ids = self.tokens(&prompt::render(messages)?)?;
+        let rendered = prompt::render_tools(messages, tools)?;
+        let ids = self.tokens(&rendered)?;
         let n = ids.len();
         ensure!(
             n < self.context && limit > 0,
@@ -186,7 +198,16 @@ impl Engine {
         let mut save_ms = 0.;
         // Leave a tail for the next question and regenerate the final logits.
         if let Some(store) = &store {
-            let cut = n.saturating_sub(33);
+            let mut cut = n.saturating_sub(33);
+            // A new Pi session can reuse the tool schemas even if the first question changes.
+            if cached == 0 && tools.as_array().is_some_and(|t| !t.is_empty()) {
+                if let Some((system, _)) = rendered.split_once("<|start|>user") {
+                    let prefix = self.tokens(system)?;
+                    if prefix.len() >= 256 && ids.starts_with(&prefix) {
+                        cut = prefix.len();
+                    }
+                }
+            }
             if cut >= 256 && cut >= cached + 128 {
                 for part in ids[cached..cut].chunks(self.batch) {
                     self.eval(part, false)?;
@@ -229,6 +250,7 @@ impl Engine {
             if piece == b"<|eot|>"
                 || (piece != b"<|eom|>" && unsafe { gr_stop(handle, token) } != 0)
             {
+                output.push(b"<|eot|>");
                 break;
             }
             if let Some(s) = output.push(piece) {
@@ -308,13 +330,18 @@ impl Engine {
             token = ready.pop_front().unwrap();
         }
         let decode = first.elapsed().as_secs_f64().max(1e-9);
-        Ok(
+        let calls = output.calls(tools)?;
+        if env::var_os("KV_METRICS").is_some() {
+            eprintln!("prompt_tokens={n} cached_tokens={cached} disk_tokens={disk} tool_calls={} ttft_ms={:.1}", calls.len(), first.duration_since(start).as_secs_f64()*1000.);
+        }
+        Ok((
             json!({"prompt_tokens":n,"completion_tokens":count,"total_tokens":n+count,
           "prompt_tokens_details":{"cached_tokens":cached},
           "timings":{"disk_tokens":disk,"disk_load_ms":read_ms,"disk_save_ms":save_ms,"lookups":hits,"lookup_accepted":reused,"short_blocks":short,"drafted":proposed,"accepted":accepted,"ttft_ms":first.duration_since(start).as_secs_f64()*1000.,
           "prefill_tok_s":(n-cached) as f64/first.duration_since(begin).as_secs_f64(),
           "decode_tok_s":(count-1) as f64/decode}}),
-        )
+            calls,
+        ))
     }
 }
 fn main() -> Result<()> {

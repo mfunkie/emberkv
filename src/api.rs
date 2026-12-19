@@ -1,13 +1,15 @@
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 const ADDRESS: &str = "127.0.0.1:8766";
 const MODEL: &str = "glimmer-rust";
+const MODEL_ALIAS: &str = "glimmer_1_5";
 const MAX_BODY_BYTES: u64 = 8 * 1024 * 1024;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -79,12 +81,24 @@ fn handle(mut request: Request, engine: &mut crate::Engine) -> Result<()> {
     }
 
     let mut content = String::new();
-    match engine.generate(&completion.messages, completion.limit, |text| {
-        content.push_str(text);
-        Ok(())
-    }) {
-        Ok(usage) => {
-            let reason = completion.finish_reason(&usage);
+    match engine.generate_with_tools(
+        &completion.messages,
+        &completion.tools,
+        completion.limit,
+        |text| {
+            content.push_str(text);
+            Ok(())
+        },
+    ) {
+        Ok((usage, calls)) => {
+            let reason = completion.finish_reason(&usage, !calls.is_empty());
+            let mut message = json!({"role": "assistant", "content": content});
+            if !calls.is_empty() {
+                if content.is_empty() {
+                    message["content"] = Value::Null;
+                }
+                message["tool_calls"] = Value::Array(calls);
+            }
             send_json(
                 request,
                 200,
@@ -92,10 +106,10 @@ fn handle(mut request: Request, engine: &mut crate::Engine) -> Result<()> {
                     "id": completion.id,
                     "object": "chat.completion",
                     "created": completion.created,
-                    "model": MODEL,
+                    "model": completion.model,
                     "choices": [{
                         "index": 0,
-                        "message": {"role": "assistant", "content": content},
+                        "message": message,
                         "finish_reason": reason
                     }],
                     "usage": usage
@@ -109,7 +123,9 @@ fn handle(mut request: Request, engine: &mut crate::Engine) -> Result<()> {
 struct Completion {
     id: String,
     created: u64,
+    model: &'static str,
     messages: Value,
+    tools: Value,
     limit: usize,
     context: usize,
     stream: bool,
@@ -121,35 +137,37 @@ impl Completion {
         let body = body
             .as_object()
             .ok_or_else(|| anyhow!("Expected a JSON object"))?;
-        if body
-            .get("model")
-            .is_some_and(|model| model.as_str() != Some(MODEL))
-        {
-            bail!("The only supported model is {MODEL}");
+        let model = match body.get("model") {
+            None => MODEL,
+            Some(value) if value.as_str() == Some(MODEL) => MODEL,
+            Some(value) if value.as_str() == Some(MODEL_ALIAS) => MODEL_ALIAS,
+            _ => bail!("Use {MODEL} or {MODEL_ALIAS}"),
+        };
+        for key in ["function_call", "functions"] {
+            ensure!(
+                body.get(key)
+                    .is_none_or(|value| !present(value) || value.as_str() == Some("none")),
+                "Use tools instead of legacy functions"
+            );
         }
-        for key in ["tools", "functions"] {
-            if body.get(key).is_some_and(present) {
-                bail!("Tool and function calls are not supported");
-            }
-        }
-        for key in ["tool_choice", "function_call"] {
-            if body
-                .get(key)
-                .is_some_and(|value| !value.is_null() && value.as_str() != Some("none"))
-            {
-                bail!("Tool and function calls are not supported");
-            }
+        let mut tools = parse_tools(body.get("tools"))?;
+        match body.get("tool_choice") {
+            None | Some(Value::Null) => {}
+            Some(value) if value.as_str() == Some("auto") => {}
+            Some(value) if value.as_str() == Some("none") => tools.clear(),
+            _ => bail!("Only auto and none tool_choice modes are supported"),
         }
         if body.get("n").is_some_and(|value| value.as_u64() != Some(1)) {
             bail!("Only one completion is supported");
         }
+        let mut calls = HashMap::new();
         let messages = body
             .get("messages")
             .and_then(Value::as_array)
             .filter(|messages| !messages.is_empty())
             .ok_or_else(|| anyhow!("Expected a nonempty messages array"))?
             .iter()
-            .map(normalize_message)
+            .map(|message| normalize_message(message, &mut calls))
             .collect::<Result<Vec<_>>>()?;
         let limit = match body
             .get("max_completion_tokens")
@@ -178,6 +196,8 @@ impl Completion {
         Ok(Self {
             id: format!("chatcmpl-{now}-{sequence}"),
             created: now,
+            model,
+            tools: Value::Array(tools),
             messages: Value::Array(messages),
             limit: limit.min(context),
             context,
@@ -186,7 +206,10 @@ impl Completion {
         })
     }
 
-    fn finish_reason(&self, usage: &Value) -> &'static str {
+    fn finish_reason(&self, usage: &Value, has_calls: bool) -> &'static str {
+        if has_calls {
+            return "tool_calls";
+        }
         let completion_tokens = usage["completion_tokens"].as_u64().unwrap_or_default();
         let prompt_tokens = usage["prompt_tokens"].as_u64().unwrap_or_default();
         let total_tokens = prompt_tokens.saturating_add(completion_tokens);
@@ -202,7 +225,7 @@ impl Completion {
             "id": self.id,
             "object": "chat.completion.chunk",
             "created": self.created,
-            "model": MODEL,
+            "model": self.model,
             "choices": choices
         });
         if self.include_usage {
@@ -216,29 +239,101 @@ fn present(value: &Value) -> bool {
     !value.is_null() && !value.as_array().is_some_and(Vec::is_empty)
 }
 
-fn normalize_message(message: &Value) -> Result<Value> {
-    let role = message
-        .get("role")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("Each message must have a role"))?;
-    if matches!(role, "tool" | "function")
-        || ["tool_calls", "function_call"]
-            .iter()
-            .any(|key| message.get(key).is_some_and(present))
-    {
-        bail!("Tool and function calls are not supported");
+fn required_string<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
+    value[field]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| anyhow!("Expected a nonempty {field} string"))
+}
+
+fn tool_name(function: &Value) -> Result<&str> {
+    let name = required_string(function, "name")?;
+    ensure!(
+        name.len() <= 64
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')),
+        "Invalid function name"
+    );
+    Ok(name)
+}
+
+fn parse_tools(value: Option<&Value>) -> Result<Vec<Value>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let tools = value
+        .as_array()
+        .ok_or_else(|| anyhow!("Expected a tools array"))?;
+    let mut names = HashSet::new();
+    for tool in tools {
+        ensure!(
+            tool["type"].as_str() == Some("function"),
+            "Expected a function tool"
+        );
+        let function = &tool["function"];
+        let name = tool_name(function)?;
+        ensure!(names.insert(name), "Duplicate function name");
+        ensure!(
+            function.get("description").is_none_or(Value::is_string)
+                && function.get("parameters").is_none_or(Value::is_object),
+            "Invalid function description or parameters"
+        );
     }
-    if !matches!(role, "system" | "user" | "assistant") {
-        bail!("Unsupported message role: {role}");
+    Ok(tools.clone())
+}
+
+fn normalize_message(message: &Value, pending: &mut HashMap<String, String>) -> Result<Value> {
+    let role = required_string(message, "role")?;
+    ensure!(
+        matches!(role, "system" | "user" | "assistant" | "tool"),
+        "Unsupported message role: {role}"
+    );
+    ensure!(
+        message
+            .get("function_call")
+            .is_none_or(|value| !present(value)),
+        "Use tool_calls instead of legacy function_call"
+    );
+    let mut calls = Vec::new();
+    if let Some(value) = message.get("tool_calls").filter(|value| !value.is_null()) {
+        let items = value
+            .as_array()
+            .ok_or_else(|| anyhow!("Expected a tool_calls array"))?;
+        ensure!(
+            items.is_empty() || role == "assistant",
+            "Expected an assistant tool call"
+        );
+        for call in items {
+            ensure!(
+                call["type"].as_str() == Some("function"),
+                "Expected a function call"
+            );
+            let id = required_string(call, "id")?;
+            let function = &call["function"];
+            let name = tool_name(function)?;
+            let args: Value = serde_json::from_str(
+                function["arguments"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("Expected a function arguments string"))?,
+            )?;
+            ensure!(args.is_object(), "Expected a function arguments object");
+            ensure!(
+                pending.insert(id.into(), name.into()).is_none(),
+                "Duplicate pending tool call ID"
+            );
+            calls.push(json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}}));
+        }
     }
     let content = match message.get("content") {
         Some(Value::String(content)) => content.clone(),
         Some(Value::Array(parts)) => {
             let mut content = String::new();
             for part in parts {
-                if part["type"].as_str() != Some("text") {
-                    bail!("Only plain text message content is supported");
-                }
+                ensure!(
+                    part["type"].as_str() == Some("text"),
+                    "Only plain text message content is supported"
+                );
                 content.push_str(
                     part["text"]
                         .as_str()
@@ -247,34 +342,73 @@ fn normalize_message(message: &Value) -> Result<Value> {
             }
             content
         }
+        None | Some(Value::Null) if !calls.is_empty() => String::new(),
         _ => bail!("Each message must have plain text content"),
     };
-    Ok(json!({"role": role, "content": content}))
+    let mut normalized = json!({"role": role, "content": content});
+    if !calls.is_empty() {
+        normalized["tool_calls"] = Value::Array(calls);
+    }
+    if role == "assistant" {
+        if let Some(reasoning) = message.get("reasoning_content").and_then(Value::as_str) {
+            normalized["reasoning_content"] = json!(reasoning);
+        }
+    }
+    if role == "tool" {
+        let id = required_string(message, "tool_call_id")?;
+        let name = pending
+            .remove(id)
+            .ok_or_else(|| anyhow!("Tool result has no matching call ID"))?;
+        normalized["name"] = json!(name);
+    }
+    Ok(normalized)
 }
 
 fn stream(request: Request, engine: &mut crate::Engine, completion: &Completion) -> Result<()> {
     let mut request = Some(request);
     let mut writer = None;
-    let generation = engine.generate(&completion.messages, completion.limit, |text| {
-        if text.is_empty() {
-            return Ok(());
-        }
-        let writer = stream_writer(&mut request, &mut writer, completion)?;
-        send_event(
-            writer,
-            &completion.chunk(json!([{
-                "index": 0, "delta": {"content": text}, "finish_reason": null
-            }])),
-        )
-    });
-
-    match generation {
-        Ok(usage) => {
+    let generation = engine.generate_with_tools(
+        &completion.messages,
+        &completion.tools,
+        completion.limit,
+        |text| {
+            if text.is_empty() {
+                return Ok(());
+            }
             let writer = stream_writer(&mut request, &mut writer, completion)?;
             send_event(
                 writer,
                 &completion.chunk(json!([{
-                    "index": 0, "delta": {}, "finish_reason": completion.finish_reason(&usage)
+                    "index": 0, "delta": {"content": text}, "finish_reason": null
+                }])),
+            )
+        },
+    );
+
+    match generation {
+        Ok((usage, calls)) => {
+            let writer = stream_writer(&mut request, &mut writer, completion)?;
+            let reason = completion.finish_reason(&usage, !calls.is_empty());
+            if !calls.is_empty() {
+                let deltas: Vec<_> = calls
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, mut call)| {
+                        call["index"] = json!(index);
+                        call
+                    })
+                    .collect();
+                send_event(
+                    writer,
+                    &completion.chunk(json!([{
+                        "index": 0, "delta": {"tool_calls": deltas}, "finish_reason": null
+                    }])),
+                )?;
+            }
+            send_event(
+                writer,
+                &completion.chunk(json!([{
+                    "index": 0, "delta": {}, "finish_reason": reason
                 }])),
             )?;
             if completion.include_usage {
@@ -366,15 +500,45 @@ mod tests {
         assert!(Completion::parse(json!({"messages":[]}), 8192).is_err());
     }
     #[test]
+    fn pi_tool_roundtrip() {
+        let body = json!({
+            "model": "glimmer_1_5",
+            "tools": [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}],
+            "messages": [
+                {"role": "user", "content": "Read README.md"},
+                {"role": "assistant", "content": null, "tool_calls": [{
+                    "id": "call_read",
+                    "type": "function",
+                    "function": {"name": "read", "arguments": "{\"path\":\"README.md\"}"}
+                }]},
+                {"role": "tool", "tool_call_id": "call_read", "content": "Glimmer Rust engine"}
+            ]
+        });
+        let request = Completion::parse(body.clone(), 8192).unwrap();
+        assert_eq!(request.model, MODEL_ALIAS);
+        assert_eq!(request.tools[0]["function"]["name"], "read");
+        assert_eq!(
+            request.messages[1]["tool_calls"][0]["function"]["arguments"]["path"],
+            "README.md"
+        );
+        assert_eq!(request.messages[2]["name"], "read");
+        assert_eq!(request.finish_reason(&json!({}), true), "tool_calls");
+
+        let mut mismatch = body;
+        mismatch["messages"][2]["tool_call_id"] = json!("unknown");
+        assert!(Completion::parse(mismatch, 8192).is_err());
+    }
+
+    #[test]
     fn stream_usage() {
         let req=Completion::parse(json!({"messages":[{"role":"user","content":"hi"}],"max_tokens":64,"stream":true,"stream_options":{"include_usage":true}}),8192).unwrap();
         assert!(req.stream && req.include_usage);
         assert_eq!(
-            req.finish_reason(&json!({"completion_tokens":64,"prompt_tokens":100})),
+            req.finish_reason(&json!({"completion_tokens":64,"prompt_tokens":100}), false),
             "length"
         );
         assert_eq!(
-            req.finish_reason(&json!({"completion_tokens":35,"prompt_tokens":100})),
+            req.finish_reason(&json!({"completion_tokens":35,"prompt_tokens":100}), false),
             "stop"
         );
     }

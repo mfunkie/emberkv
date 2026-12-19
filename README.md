@@ -1,6 +1,6 @@
 # Glimmer Rust engine for Apple Silicon
 
-This experimental server uses the official Meta Muse Glimmer 1.5 30B Q4_K model. It has a separate endpoint from Meta. It does not modify Pi.
+This experimental server uses the official Meta Muse Glimmer 1.5 30B Q4_K model. It has a separate endpoint from Meta. Pi can use the local Rust endpoint through its Glimmer profile.
 
 ## Quick start
 
@@ -19,11 +19,32 @@ curl http://127.0.0.1:8766/v1/chat/completions -H 'Content-Type: application/jso
   -d '{"model":"glimmer-rust","messages":[{"role":"user","content":"Hi"}],"max_tokens":256}'
 ```
 
+## Pi and T3 Code
+
+Use one local server at a time. Start the Rust server from this directory.
+
+```sh
+./run-kv serve
+```
+
+From a second terminal, connect the existing local Pi profile once. The script checks the server model before it updates the profile. It preserves the other providers and the global default.
+
+```sh
+./pi/connect.py rust
+./pi/chat
+```
+
+In T3 Code, select Pi and `muse-inference/glimmer_1_5` in a new session. The Rust server accepts this alias on port 8766. It uses fixed low reasoning effort. Pi handles tool execution and permissions. The optional Pi extension at `pi/glimmer-fast.ts` limits the default set of tools. Use the prefix `[full]` for the full set.
+
+Set `KV_METRICS=1` before server startup to log token counts and first token time. The cache contains private prompt data. Git excludes the cache, weights, local configuration, logs and build directories.
+
+To switch back, stop the Rust server. Start `../glimmer serve` and run `./pi/connect.py meta` from a second terminal. Start a new Pi session.
+
 ## Architecture
 
-Rust renders Meta's chat template with MiniJinja, schedules prompt batches, reuses matching token prefixes, verifies DFlash proposals, and filters recipient frames. It sends only the final answer to the client. A C++ bridge calls the pinned llama.cpp library for tokenization, tensor evaluation, and draft proposals. The Metal backend uses Flash Attention. The local patch preserves F16 for the sliding attention layers when Q4_1 is active. The independent Metal microbenchmark tests a fused SwiGLU kernel outside the model graph.
+Rust renders Meta's chat template with MiniJinja, schedules prompt batches, reuses matching token prefixes, verifies DFlash proposals, and filters recipient frames. It sends user text and declared tool calls to the client. A C++ bridge calls the pinned llama.cpp library for tokenization, tensor evaluation, and draft proposals. The Metal backend uses Flash Attention. The local patch preserves F16 for the sliding attention layers when Q4_1 is active. The independent Metal microbenchmark tests a fused SwiGLU kernel outside the model graph.
 
-The server processes one request at a time. The text API supports JSON and SSE. It uses greedy selection and low reasoning effort. It ignores optional sampling controls. It rejects tools, images, and video. The server has no authentication. Keep the listener on localhost.
+The server processes one request at a time. The text API supports JSON and SSE. It uses greedy selection and low reasoning effort. It ignores optional sampling controls. It supports OpenAI function tools. It rejects images and video. The server has no authentication. Keep the listener on localhost.
 
 ## Options
 
@@ -81,7 +102,7 @@ The optional `./run-kv` profile adds disk storage to `./run-reuse`. It uses the 
 ./run-kv serve
 ```
 
-The pack command computes the document state once. The ask-file command reads the same file and adds a question. The server can also save a prefix automatically. It leaves 33 tokens at the end of the prompt. It saves at least 256 tokens and requires at least 128 new tokens per additional save.
+The pack command computes the document state once. The ask-file command reads the same file and adds a question. The server can also save a prefix automatically. For an initial Pi request with tools, it saves the system instructions and tool schemas before the first user message. For ordinary text prompts it leaves 33 tokens at the end. It saves at least 256 tokens and requires at least 128 new tokens per additional save.
 
 [Eriskii's inkling-ikv](https://github.com/Eriskii/inkling-ikv) inspired this design. Glimmer requires an exact prefix from token zero. The Rust engine cannot import Inkling files or combine independent documents. A change to the system prompt, date, or early document text can prevent reuse. The engine prefers an equal or longer prefix in memory.
 
