@@ -34,7 +34,10 @@ fn handle(mut request: Request, engine: &mut crate::Engine) -> Result<()> {
                 200,
                 json!({
                     "object": "list",
-                    "data": [{"id": MODEL, "object": "model", "created": 0, "owned_by": "local","context_length":engine.context}]
+                    "data": [{
+                        "id": MODEL, "object": "model", "created": 0, "owned_by": "local",
+                        "context_length": engine.context, "backend": env!("CARGO_PKG_NAME")
+                    }]
                 }),
             );
         }

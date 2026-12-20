@@ -66,7 +66,9 @@ The cache contains unencrypted token IDs and model state. Use only trusted local
 
 ## Pi and T3 Code
 
-Start the server with `./run-kv serve`. With [Pi](https://github.com/earendil-works/pi) installed, run these commands from a second terminal in the repository.
+For [EmberKV Native](native/README.md), start `./run-native-kv serve`. Run `./pi/connect.py native` from a second terminal. The script verifies the native backend before it updates Pi. Run `./pi/chat` to start a session.
+
+For llama.cpp, start `./run-kv serve`. With [Pi](https://github.com/earendil-works/pi) installed, run these commands from a second terminal in the repository.
 
 ```sh
 ./pi/connect.py rust

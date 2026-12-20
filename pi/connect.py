@@ -7,9 +7,9 @@ import sys
 import tempfile
 import urllib.request
 
-if sys.argv[1:] not in (["rust"], ["meta"]):
-    raise SystemExit("Usage: pi/connect.py rust|meta")
-rust = sys.argv[1] == "rust"
+if sys.argv[1:] not in (["native"], ["rust"], ["meta"]):
+    raise SystemExit("Usage: pi/connect.py native|rust|meta")
+rust = sys.argv[1] != "meta"
 path = Path.home() / ".pi/agent/models.json"
 if path.is_symlink():
     raise SystemExit("Expected a regular Pi configuration file")
@@ -30,12 +30,17 @@ if profile["baseUrl"] not in urls or [m["id"] for m in profile["models"]] != ["g
 url = urls[int(rust)]
 client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 with client.open(url + "/models", timeout=5) as response:
-    ids = {model["id"] for model in json.load(response)["data"]}
-if ("glimmer-rust" if rust else "glimmer_1_5") not in ids:
+    models = {model["id"]: model for model in json.load(response)["data"]}
+server = models.get("glimmer-rust" if rust else "glimmer_1_5")
+if server is None:
     raise SystemExit("Unexpected server model")
+native = rust and server.get("backend") == "emberkv-native"
+if sys.argv[1] == "native" and not native:
+    raise SystemExit("Expected EmberKV Native. Start ./run-native-kv serve on port 8766.")
 profile["baseUrl"] = url
 model = profile["models"][0]
-model["name"] = "Muse Glimmer 1.5 30B (Rust KV)" if rust else "Muse Glimmer 1.5 30B (Local)"
+label = "EmberKV Native" if native else "Rust KV" if rust else "Local"
+model["name"] = f"Muse Glimmer 1.5 30B ({label})"
 model["reasoning"] = not rust
 model.setdefault("compat", {})["supportsReasoningEffort"] = not rust
 path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

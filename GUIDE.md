@@ -4,7 +4,9 @@
 
 ## Pi and T3 Code
 
-Use one local server at a time. Start the Rust server from this directory.
+Use one local server at a time. For [EmberKV Native](native/README.md), start `./run-native-kv serve` and run `./pi/connect.py native` in another terminal. Both Rust servers use port 8766. The native connector verifies the backend identity.
+
+For the llama.cpp backend, start the server from this directory.
 
 ```sh
 ./run-kv serve

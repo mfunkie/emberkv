@@ -17,7 +17,14 @@ native/setup.sh
 
 The setup script installs the pinned Python packages and builds a separate Rust crate. The binary embeds the Meta chat template at compile time. It reads tokenizer.json from the local Python environment at runtime. The Rust tokenizer performs text conversion. The model download script verifies both files. The native server and the original EmberKV server use the same port. Use one at a time.
 
-The HTTP API accepts the current Pi model alias on 127.0.0.1:8766. It supports OpenAI text completions, streaming and function tools. It has no authentication. Keep it on localhost. Pi retains control of tool permissions. If Pi already points to this port, the switch requires only a server restart.
+The HTTP API accepts the current Pi model alias on 127.0.0.1:8766. It supports OpenAI text completions, streaming and function tools. It has no authentication. Keep it on localhost. Pi retains control of tool permissions. Pi can keep its existing provider and model ID. After the native server starts, run these commands from a second terminal.
+
+```sh
+./pi/connect.py native
+./pi/chat
+```
+
+The script checks that the server identifies itself as `emberkv-native`. It sets the display name to `Muse Glimmer 1.5 30B (EmberKV Native)`. In T3 Code, select the Pi model `muse-inference/glimmer_1_5`. To return to llama.cpp, stop the native server, start `./run-kv serve` and run `./pi/connect.py rust`.
 
 ## Select a profile
 
