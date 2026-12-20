@@ -489,13 +489,33 @@ fn decode_bf16(bits: u16) -> f32 {
 }
 
 fn top_k(scores: &[f32]) -> [(usize, f32); TOP_K] {
+    const LANES: usize = 16;
     let mut best = [(0, f32::NEG_INFINITY); TOP_K];
-    for (id, &score) in scores.iter().enumerate() {
+    let insert = |best: &mut [(usize, f32); TOP_K], id, score| {
         if score > best[TOP_K - 1].1 {
             let index = best.partition_point(|&(_, value)| value >= score);
             best.copy_within(index..TOP_K - 1, index + 1);
             best[index] = (id, score);
         }
+    };
+
+    let (blocks, tail) = scores.as_chunks::<LANES>();
+    for (block, values) in blocks.iter().enumerate() {
+        let threshold = best[TOP_K - 1].1;
+        // A non-short-circuit comparison lets LLVM vectorize the whole block.
+        // The cutoff only increases. Insert survivors in token order for ties.
+        let mut candidate = false;
+        for &score in values {
+            candidate |= score > threshold;
+        }
+        if candidate {
+            for (lane, &score) in values.iter().enumerate() {
+                insert(&mut best, block * LANES + lane, score);
+            }
+        }
+    }
+    for (lane, &score) in tail.iter().enumerate() {
+        insert(&mut best, blocks.len() * LANES + lane, score);
     }
     best
 }
@@ -545,6 +565,25 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn block_scan_matches_stable_sort() {
+        for len in 64..96 {
+            let mut scores: Vec<f32> = (0..len).map(|i| ((i * 37) % 13) as f32).collect();
+            scores[16..32].fill(-100.);
+            scores[32] = f32::NAN;
+            scores[48] = f32::INFINITY;
+            scores[len - 1] = 20.;
+            let mut expected: Vec<_> = scores
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, value)| !value.is_nan())
+                .collect();
+            expected.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+            assert_eq!(top_k(&scores), expected[..TOP_K]);
+        }
     }
 
     #[test]

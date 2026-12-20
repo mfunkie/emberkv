@@ -29,6 +29,7 @@ def suite(name):
         "meta": "../glimmer",
         "current": "./run-kv",
         "native": "./run-native-kv",
+        "prepared": "./run-native-kv",
         "before": "./target/native-before",
         "direct": "./run-native",
         "plain": "./run",
@@ -43,6 +44,7 @@ def suite(name):
         env = dict(os.environ, KV_DIR=str(Path(kv).resolve()))
         for key in (
             "DRAFT",
+            "PREPACK_Q4",
             "CONTEXT",
             "KV",
             "LOOKUP",
@@ -54,6 +56,8 @@ def suite(name):
             "GGML_METAL_Q4_K_PACKED_MMA",
         ):
             env.pop(key, None)
+        if name == "prepared":
+            env["PREPACK_Q4"] = "1"
         if name == "before":
             # Run a saved native release with the same profile as run-native-kv.
             env.update(PERSIST_KV="1", DRAFT="7", LOOKUP="1", CONTEXT="1048560")

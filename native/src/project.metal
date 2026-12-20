@@ -20,10 +20,41 @@ kernel void q4k_pack(device const float *input [[buffer(0)]],
     packed[group.y * 2 * p.x + tile * 64 + tid % 64] = result;
 }
 
+// Optional load-time conversion. Eight rows share a 1280-byte tile. The
+// first 256 bytes hold the same FP16 (scale, -minimum) pairs as project_q4k.
+// Four 256-byte planes follow, one per pair of packed 32-weight groups.
+// Each original 144-byte block therefore uses 160 bytes in GPU memory.
+kernel void q4k_prepare(device const uint4 *src [[buffer(0)]],
+                        device uint4 *dst [[buffer(1)]],
+                        constant uint4 &p [[buffer(2)]],
+                        uint index [[thread_position_in_grid]]) {
+    const uint blocks = p.x / 256;
+    if (index >= p.y * blocks) return;
+    const uint row = index / blocks;
+    const uint tile = (row / 8 * blocks + index % blocks) * 80;
+    const uint lane = row % 8;
+    const uint4 header = src[index * 9];
+    const half2 base = as_type<half2>(header.x);
+    uint4 lower, upper;
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+        const uint2 hi = header.yz >> (8 * j);
+        const uint lo = header.w >> (8 * j);
+        const uint2 first = hi & 63;
+        const uint2 last = ((uint2(lo, lo >> 4) & 15) | ((hi >> 2) & 48));
+        lower[j] = as_type<uint>(base * half2(first.x, -half(first.y)));
+        upper[j] = as_type<uint>(base * half2(last.x, -half(last.y)));
+        dst[tile + 16 + 16*j + 2*lane] = src[index * 9 + 1 + 2*j];
+        dst[tile + 17 + 16*j + 2*lane] = src[index * 9 + 2 + 2*j];
+    }
+    dst[tile + lane] = lower;
+    dst[tile + 8 + lane] = upper;
+}
+
 // Each SIMD group owns Rows x Tokens fragments of 8 x 8. Narrow batches
 // partition K across Splits groups and reduce the partial sums in FP32.
 // All projection widths in the target and draft models are multiples of 32.
-template<uint Rows, uint Tokens, uint Splits>
+template<uint Rows, uint Tokens, uint Splits, bool Prepared>
 inline void project_q4k(device const uchar *weights,
                         device const half4 *input,
                         device float *out,
@@ -42,19 +73,30 @@ inline void project_q4k(device const uchar *weights,
             sums[r][j] = make_filled_simdgroup_matrix<float, 8, 8>(0);
     }
     for (uint block = sg; block < p.x / 256; block += Splits) {
-        uint4 header[Rows];
+        uint4 header[Rows], upper[Rows];
+        device const uchar *codes_base[Rows];
         #pragma unroll
         for (uint r = 0; r < Rows; ++r) {
-            device const uchar *w = weights + (row + 8*r) * stride + block * 144;
-            header[r] = *reinterpret_cast<device const uint4 *>(w);
+            const uint i = row + 8*r;
+            if (Prepared) {
+                const uint tile = (i / 8 * (p.x / 256) + block) * 1280;
+                device const uint4 *meta = reinterpret_cast<device const uint4 *>(weights + tile);
+                header[r] = meta[i % 8];
+                upper[r] = meta[8 + i % 8];
+                codes_base[r] = weights + tile + 256 + (i % 8) * 32;
+            } else {
+                device const uchar *w = weights + i * stride + block * 144;
+                header[r] = *reinterpret_cast<device const uint4 *>(w);
+                codes_base[r] = w + 16;
+            }
         }
         #pragma unroll
         for (uint pair = 0; pair < 4; ++pair) {
             uint2 codes[Rows];
             #pragma unroll
             for (uint r = 0; r < Rows; ++r) {
-                device const uchar *w = weights + (row + 8*r) * stride + block * 144;
-                codes[r] = *reinterpret_cast<device const uint2 *>(w + 16 + pair * 32 + t * 4);
+                const uint offset = pair * (Prepared ? 256 : 32) + t * 4;
+                codes[r] = *reinterpret_cast<device const uint2 *>(codes_base[r] + offset);
             }
             #pragma unroll
             for (uint h = 0; h < 2; ++h) {
@@ -69,14 +111,19 @@ inline void project_q4k(device const uchar *weights,
                 half2 scales[Rows];
                 #pragma unroll
                 for (uint r = 0; r < Rows; ++r) {
-                    // First four scale/min pairs occupy six low bits each.
-                    // The last four combine their high bits with a nibble.
-                    const uint shift = ((pair % 2) * 2 + h) * 8;
-                    const uint2 hi = header[r].yz >> shift;
-                    const uint lo = header[r].w >> shift;
-                    const uint2 sm = pair < 2 ? hi & 63
-                        : ((uint2(lo, lo >> 4) & 15) | ((hi >> 2) & 48));
-                    scales[r] = as_type<half2>(header[r].x) * half2(sm.x, -half(sm.y));
+                    if (Prepared) {
+                        const uint4 meta = pair < 2 ? header[r] : upper[r];
+                        scales[r] = as_type<half2>(meta[(pair % 2) * 2 + h]);
+                    } else {
+                        // First four scale/min pairs occupy six low bits each.
+                        // The last four combine their high bits with a nibble.
+                        const uint shift = ((pair % 2) * 2 + h) * 8;
+                        const uint2 hi = header[r].yz >> shift;
+                        const uint lo = header[r].w >> shift;
+                        const uint2 sm = pair < 2 ? hi & 63
+                            : ((uint2(lo, lo >> 4) & 15) | ((hi >> 2) & 48));
+                        scales[r] = as_type<half2>(header[r].x) * half2(sm.x, -half(sm.y));
+                    }
                 }
                 #pragma unroll
                 for (uint z = 0; z < 4; ++z) {
@@ -132,7 +179,7 @@ inline void project_q4k(device const uchar *weights,
     }
 }
 
-#define Q4K_PROJECT(NAME, ROWS, TOKENS, SPLITS) \
+#define Q4K_PROJECT(NAME, ROWS, TOKENS, SPLITS, PREPARED) \
 kernel void NAME(device const uchar *weights [[buffer(0)]], \
                  device const half4 *input [[buffer(1)]], \
                  device float *out [[buffer(2)]], \
@@ -141,9 +188,13 @@ kernel void NAME(device const uchar *weights [[buffer(0)]], \
                  uint lane [[thread_index_in_simdgroup]], \
                  uint sg [[simdgroup_index_in_threadgroup]]) { \
     threadgroup float2 partials[SPLITS == 1 ? 1 : ROWS * TOKENS * SPLITS * 32]; \
-    project_q4k<ROWS, TOKENS, SPLITS>(weights, input, out, p, group, lane, sg, partials); \
+    project_q4k<ROWS, TOKENS, SPLITS, PREPARED>(weights, input, out, p, group, lane, sg, partials); \
 }
 
-Q4K_PROJECT(q4k_verify, 2, 1, 8)
-Q4K_PROJECT(q4k_short, 2, 2, 8)
-Q4K_PROJECT(q4k_prefill, 4, 2, 1)
+Q4K_PROJECT(q4k_verify, 2, 1, 8, false)
+Q4K_PROJECT(q4k_short, 2, 2, 8, false)
+Q4K_PROJECT(q4k_verify_prepared, 2, 1, 8, true)
+Q4K_PROJECT(q4k_short_prepared, 2, 2, 8, true)
+
+// Keep the former 32-row tile as a baseline for native/quant-test.
+Q4K_PROJECT(q4k_prefill, 4, 2, 1, false)

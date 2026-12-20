@@ -5,7 +5,22 @@
 #include <stdlib.h>
 
 enum { head_dim = 128, q_heads = 32, kv_heads = 2, batches = 32 };
-enum { q_width = q_heads * head_dim, kv_width = kv_heads * head_dim, max_tokens = 4096 + batches };
+enum { q_width = q_heads * head_dim, kv_width = kv_heads * head_dim, max_tokens = 8192 + batches };
+enum { ring_tokens = 4096 };
+
+struct attention_path {
+    const char *name;
+    const char *symbol;
+    unsigned groups;
+    unsigned threads;
+};
+
+static const struct attention_path paths[] = {
+    {"base", "glimmer_attention", q_heads, 128},
+    {"pair", "glimmer_attention_pair", q_heads / 2, 256},
+    {"tiled", "glimmer_attention_prefill", kv_heads, 128},
+};
+enum { path_count = sizeof(paths) / sizeof(paths[0]) };
 
 static float sample(uint32_t index, uint32_t seed) {
     uint32_t bits = (index + seed) * 2654435761u;
@@ -104,7 +119,7 @@ static float reference_attention_error(
 
 static BOOL check(
     id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> library,
-    unsigned position, unsigned window, BOOL use_gate, BOOL rope, NSString *symbol
+    unsigned position, unsigned window, BOOL use_gate, BOOL rope, const struct attention_path *path
 ) {
     id<MTLBuffer> q = new_buffer(device, batches * q_width * sizeof(float));
     id<MTLBuffer> k = new_buffer(device, batches * kv_width * sizeof(float));
@@ -112,7 +127,8 @@ static BOOL check(
     id<MTLBuffer> norm = new_buffer(device, head_dim * sizeof(float));
     id<MTLBuffer> gate = new_buffer(device, q.length);
     id<MTLBuffer> result = new_buffer(device, q.length);
-    id<MTLBuffer> kc = new_buffer(device, max_tokens * kv_width * sizeof(_Float16));
+    const unsigned cache_tokens = window ? ring_tokens : position + batches;
+    id<MTLBuffer> kc = new_buffer(device, cache_tokens * kv_width * sizeof(_Float16));
     id<MTLBuffer> vc = new_buffer(device, kc.length);
     float expected_q[batches * q_width], expected_k[batches * kv_width], weight[head_dim];
     static _Float16 expected_kc[max_tokens * kv_width], expected_vc[max_tokens * kv_width];
@@ -129,8 +145,9 @@ static BOOL check(
         ((float *)v.contents)[i] = sample(i, 5);
     }
     for (unsigned i = 0; i < position * kv_width; ++i) {
-        ((_Float16 *)kc.contents)[i] = expected_kc[i] = (_Float16)sample(i, 6);
-        ((_Float16 *)vc.contents)[i] = expected_vc[i] = (_Float16)sample(i, 7);
+        const unsigned physical = window ? i % (ring_tokens * kv_width) : i;
+        ((_Float16 *)kc.contents)[physical] = expected_kc[i] = (_Float16)sample(i, 6);
+        ((_Float16 *)vc.contents)[physical] = expected_vc[i] = (_Float16)sample(i, 7);
     }
     for (unsigned row = 0; row < batches; ++row) {
         for (unsigned head = 0; head < q_heads; ++head) {
@@ -167,7 +184,7 @@ static BOOL check(
     [compute setBytes:kv_params length:sizeof(kv_params) atIndex:4];
     [compute dispatchThreads:MTLSizeMake(batches * kv_width, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-    [compute setComputePipelineState:pipeline(device, library, symbol)];
+    [compute setComputePipelineState:pipeline(device, library, @(path->symbol))];
     [compute setBuffer:q offset:0 atIndex:0];
     [compute setBuffer:kc offset:0 atIndex:1];
     [compute setBuffer:vc offset:0 atIndex:2];
@@ -175,9 +192,8 @@ static BOOL check(
     [compute setBuffer:result offset:0 atIndex:4];
     uint32_t attention_params[4] = {batches, position, window, use_gate};
     [compute setBytes:attention_params length:sizeof(attention_params) atIndex:5];
-    const unsigned groups = [symbol isEqualToString:@"glimmer_attention_prefill"] ? kv_heads : q_heads;
-    [compute dispatchThreadgroups:MTLSizeMake(groups, batches, 1)
-             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [compute dispatchThreadgroups:MTLSizeMake(path->groups, batches, 1)
+             threadsPerThreadgroup:MTLSizeMake(path->threads, 1, 1)];
     [compute endEncoding];
     [command commit];
     [command waitUntilCompleted];
@@ -192,7 +208,7 @@ static BOOL check(
         q_error = fmaxf(q_error, isfinite(actual) ? fabsf(actual - expected_q[i]) : INFINITY);
     }
     for (unsigned i = position * kv_width; i < (position + batches) * kv_width; ++i) {
-        const unsigned physical = window ? i % (4096 * kv_width) : i;
+        const unsigned physical = window ? i % (ring_tokens * kv_width) : i;
         const float actual_key = ((_Float16 *)kc.contents)[physical];
         const float actual_value = ((_Float16 *)vc.contents)[physical];
         k_error = fmaxf(k_error, isfinite(actual_key) ? fabsf(actual_key - expected_kc[i]) : INFINITY);
@@ -202,14 +218,14 @@ static BOOL check(
         result.contents, expected_q, gate.contents, expected_kc, expected_vc, position, window, use_gate
     );
     printf("%s position=%u window=%u gate=%d rope=%d max_abs_error query=%g key=%g value=%g attention=%g\n",
-           symbol.UTF8String, position, window, use_gate, rope, q_error, k_error, value_error, attention_error);
+           path->symbol, position, window, use_gate, rope, q_error, k_error, value_error, attention_error);
     return q_error < 1e-4f && k_error < 0.0025f && value_error == 0 && attention_error < 0.001f;
 }
 
 static double measure(
     id<MTLCommandQueue> queue, id<MTLComputePipelineState> state,
     NSArray<id<MTLBuffer>> *buffers, uint32_t n, uint32_t position, uint32_t window,
-    unsigned groups
+    const struct attention_path *path
 ) {
     id<MTLCommandBuffer> command = [queue commandBuffer];
     id<MTLComputeCommandEncoder> compute = [command computeCommandEncoder];
@@ -219,7 +235,8 @@ static double measure(
     }
     uint32_t params[4] = {n, position, window, 1};
     [compute setBytes:params length:sizeof(params) atIndex:5];
-    [compute dispatchThreadgroups:MTLSizeMake(groups, n, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [compute dispatchThreadgroups:MTLSizeMake(path->groups, n, 1)
+             threadsPerThreadgroup:MTLSizeMake(path->threads, 1, 1)];
     [compute endEncoding];
     [command commit];
     [command waitUntilCompleted];
@@ -243,39 +260,44 @@ static double median(double *values, unsigned count) {
 
 static void bench(
     id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> library,
-    uint32_t n, uint32_t position, uint32_t window
+    uint32_t n, uint32_t position, uint32_t window, unsigned first_path, unsigned last_path
 ) {
     id<MTLBuffer> q = new_buffer(device, n * q_width * sizeof(float));
     id<MTLBuffer> gate = new_buffer(device, q.length);
     id<MTLBuffer> result = new_buffer(device, q.length);
-    id<MTLBuffer> kc = new_buffer(device, (position + n) * kv_width * sizeof(_Float16));
+    const unsigned cache_tokens = window ? ring_tokens : position + n;
+    id<MTLBuffer> kc = new_buffer(device, cache_tokens * kv_width * sizeof(_Float16));
     id<MTLBuffer> vc = new_buffer(device, kc.length);
     for (unsigned i = 0; i < n * q_width; ++i) {
         ((float *)q.contents)[i] = sample(i, 2);
         ((float *)gate.contents)[i] = sample(i, 3);
     }
     for (unsigned i = 0; i < (position + n) * kv_width; ++i) {
-        ((_Float16 *)kc.contents)[i] = (_Float16)sample(i, 6);
-        ((_Float16 *)vc.contents)[i] = (_Float16)sample(i, 7);
+        const unsigned physical = window ? i % (ring_tokens * kv_width) : i;
+        ((_Float16 *)kc.contents)[physical] = (_Float16)sample(i, 6);
+        ((_Float16 *)vc.contents)[physical] = (_Float16)sample(i, 7);
     }
     NSArray<id<MTLBuffer>> *buffers = @[q, kc, vc, gate, result];
-    id<MTLComputePipelineState> base = pipeline(device, library, @"glimmer_attention");
-    id<MTLComputePipelineState> tiled = pipeline(device, library, @"glimmer_attention_prefill");
     enum { repeats = 9 };
-    double reference[repeats], candidate[repeats];
-    measure(queue, base, buffers, n, position, window, q_heads);
-    measure(queue, tiled, buffers, n, position, window, kv_heads);
+    id<MTLComputePipelineState> states[path_count];
+    double timings[path_count][repeats];
+    const unsigned selected_count = last_path - first_path;
+    for (unsigned p = first_path; p < last_path; ++p) {
+        states[p] = pipeline(device, library, @(paths[p].symbol));
+        measure(queue, states[p], buffers, n, position, window, &paths[p]);
+    }
     for (unsigned i = 0; i < repeats; ++i) {
-        if (i % 2 == 0) {
-            reference[i] = measure(queue, base, buffers, n, position, window, q_heads);
-            candidate[i] = measure(queue, tiled, buffers, n, position, window, kv_heads);
-        } else {
-            candidate[i] = measure(queue, tiled, buffers, n, position, window, kv_heads);
-            reference[i] = measure(queue, base, buffers, n, position, window, q_heads);
+        // Rotate which pipeline runs first to reduce order bias.
+        for (unsigned j = 0; j < selected_count; ++j) {
+            const unsigned p = first_path + (i + j) % selected_count;
+            timings[p][i] = measure(queue, states[p], buffers, n, position, window, &paths[p]);
         }
     }
-    printf("n=%u position=%u window=%u base=%.4f ms tiled=%.4f ms\n",
-        n, position, window, median(reference, repeats), median(candidate, repeats));
+    printf("n=%u position=%u window=%u", n, position, window);
+    for (unsigned p = first_path; p < last_path; ++p) {
+        printf(" %s=%.4f ms", paths[p].name, median(timings[p], repeats));
+    }
+    printf("\n");
 }
 
 int main(int argc, char **argv) {
@@ -289,23 +311,43 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Metal library failed: %s\n", error.localizedDescription.UTF8String);
             return 1;
         }
-        if (argc > 1 && strcmp(argv[1], "bench") == 0) {
+        const BOOL timing = argc > 1 && strcmp(argv[1], "bench") == 0;
+        unsigned first_path = 0, last_path = path_count;
+        if (argc == 3) {
+            while (first_path < path_count && strcmp(argv[2], paths[first_path].name) != 0) {
+                ++first_path;
+            }
+            last_path = first_path + 1;
+        }
+        if (argc > 3 || first_path == path_count || (argc > 1 && !timing && strcmp(argv[1], "check") != 0)) {
+            fprintf(stderr, "Usage: %s [check|bench [base|pair|tiled]]\n", argv[0]);
+            return 2;
+        }
+        if (timing) {
             const unsigned sizes[] = {1, 8, 32, 128};
             for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
                 const unsigned n = sizes[i];
-                bench(device, queue, library, n, 384, 0);
-                bench(device, queue, library, n, 2048, 2048);
+                bench(device, queue, library, n, 384, 0, first_path, last_path);
+                bench(device, queue, library, n, 2048, 2048, first_path, last_path);
             }
+            bench(device, queue, library, 8, 768, 0, first_path, last_path);
+            bench(device, queue, library, 8, 8192, 0, first_path, last_path);
+            bench(device, queue, library, 8, 8192, 2048, first_path, last_path);
             return 0;
         }
-        BOOL full = check(device, queue, library, 0, 0, NO, NO, @"glimmer_attention");
-        BOOL gated = check(device, queue, library, 193, 0, YES, YES, @"glimmer_attention");
-        BOOL window = check(device, queue, library, 81, 7, NO, YES, @"glimmer_attention");
-        BOOL wrap = check(device, queue, library, 4094, 2048, YES, NO, @"glimmer_attention");
-        BOOL tiled = check(device, queue, library, 0, 0, NO, NO, @"glimmer_attention_prefill")
-            && check(device, queue, library, 193, 0, YES, YES, @"glimmer_attention_prefill")
-            && check(device, queue, library, 81, 7, NO, YES, @"glimmer_attention_prefill")
-            && check(device, queue, library, 4094, 2048, YES, NO, @"glimmer_attention_prefill");
-        return full && gated && window && wrap && tiled ? 0 : 1;
+        BOOL pass = YES;
+        for (unsigned p = first_path; p < last_path; ++p) {
+            const struct attention_path *path = &paths[p];
+            pass &= check(device, queue, library, 0, 0, NO, NO, path);
+            pass &= check(device, queue, library, 193, 0, YES, YES, path);
+            pass &= check(device, queue, library, 81, 7, NO, YES, path);
+            pass &= check(device, queue, library, 384, 0, YES, NO, path);
+            pass &= check(device, queue, library, 768, 0, NO, NO, path);
+            pass &= check(device, queue, library, 2048, 2048, YES, NO, path);
+            pass &= check(device, queue, library, 4094, 2048, YES, NO, path);
+            pass &= check(device, queue, library, 8192, 0, NO, NO, path);
+            pass &= check(device, queue, library, 8192, 2048, YES, NO, path);
+        }
+        return pass ? 0 : 1;
     }
 }

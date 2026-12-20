@@ -51,6 +51,13 @@ impl Engine {
             None
         };
         let model = gpu::Model::new(Path::new(WEIGHTS), context, width != 0)?;
+        if env::var("KV_METRICS").as_deref() == Ok("1") {
+            eprintln!(
+                "Initial Metal allocations: {} bytes (PREPACK_Q4={})",
+                model.gpu.device.current_allocated_size(),
+                u8::from(gpu::prepare_weights())
+            );
+        }
         Ok(Self {
             context,
             model,

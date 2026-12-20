@@ -1,14 +1,19 @@
 use crate::gguf::Gguf;
 use anyhow::{anyhow, ensure, Context, Result};
 use metal::*;
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, os::unix::fs::FileExt, path::Path};
 pub const D: usize = 6656;
 pub const FF: usize = 19968;
 pub const VOC: usize = 202048;
 pub const LAYERS: usize = 52;
 pub const BATCH: usize = 128;
 const SHARED: MTLResourceOptions = MTLResourceOptions::StorageModeShared;
+pub fn prepare_weights() -> bool {
+    std::env::var("PREPACK_Q4").as_deref() == Ok("1")
+}
+
 pub struct Gpu {
+    prepared: bool,
     pub device: Device,
     pub queue: CommandQueue,
     packed: Buffer,
@@ -43,6 +48,7 @@ impl Gpu {
         // serial encoder may reuse this workspace after each projection.
         let packed = device.new_buffer((BATCH * 5 * D * 2) as u64, SHARED);
         Ok(Self {
+            prepared: prepare_weights(),
             packed,
             device,
             queue,
@@ -63,10 +69,53 @@ impl Gpu {
             t.dims,
             t.kind
         );
-        let src = &g.data[t.offset..t.offset + t.bytes];
-        Ok(self
-            .device
-            .new_buffer_with_data(src.as_ptr().cast(), src.len() as u64, SHARED))
+        // Metal shared storage is CPU-accessible. Read directly into the
+        // new buffer before any command can use it. Only the GGUF directory
+        // needs a mapping; the OS can reclaim file pages during upload.
+        let original = self.alloc(t.bytes);
+        ensure!(
+            original.length() == t.bytes as u64 && !original.contents().is_null(),
+            "Could not allocate Metal storage for {name}"
+        );
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(original.contents().cast::<u8>(), t.bytes) };
+        g.file
+            .read_exact_at(dst, t.offset as u64)
+            .with_context(|| format!("Read tensor {name}"))?;
+        // The embedding lookup reads original GGUF rows directly.
+        if self.prepared && kind == 12 && name != "token_embd.weight" {
+            ensure!(dims.len() == 2, "Expected Q4_K matrix: {name}");
+            self.prepare(&original, dims[0], dims[1])
+        } else {
+            Ok(original)
+        }
+    }
+    fn prepare(&self, original: &Buffer, k: usize, m: usize) -> Result<Buffer> {
+        ensure!(
+            k.is_multiple_of(256) && m.is_multiple_of(8),
+            "Invalid Q4_K tile dimensions"
+        );
+        let blocks = k / 256 * m;
+        ensure!(
+            original.length() == (blocks * 144) as u64,
+            "Bad Q4_K byte count"
+        );
+        // Drain each command's retained resources before the next tensor.
+        objc::rc::autoreleasepool(|| {
+            let converted = self.alloc(blocks * 160);
+            let command = self.queue.new_command_buffer();
+            let encoder = command.new_compute_command_encoder();
+            self.run(
+                encoder,
+                "q4k_prepare",
+                &[original, &converted],
+                [k, m, 0, 0],
+                (blocks.div_ceil(256), 1, 256),
+            );
+            encoder.end_encoding();
+            Self::finish(command)?;
+            Ok(converted)
+        })
     }
     pub fn run(
         &self,
@@ -103,29 +152,43 @@ impl Gpu {
         projections: &[(&Buffer, &Buffer, usize)],
     ) {
         assert!(k.is_multiple_of(256) && k <= 5 * D && n <= BATCH);
-        if n > 2 {
-            let tiles = if n <= 8 { 1 } else { 2 * n.div_ceil(16) };
+        if n <= 2 && !self.prepared {
+            for &(weight, output, m) in projections {
+                self.run(
+                    e,
+                    "q4k_mv_split",
+                    &[weight, input, output],
+                    [k, m, n, 0],
+                    (m.div_ceil(8), n, 128),
+                );
+            }
+            return;
+        }
+
+        // Both tiles split K across eight SIMD groups. Pad only the last tile.
+        let (names, tokens) = if n <= 8 {
+            (["q4k_verify", "q4k_verify_prepared"], 8)
+        } else {
+            (["q4k_short", "q4k_short_prepared"], 16)
+        };
+        let name = names[self.prepared as usize];
+        let groups = n.div_ceil(tokens);
+        self.run(
+            e,
+            "q4k_pack",
+            &[input, &self.packed],
+            [k, 0, n, 0],
+            (k / 128, groups * (tokens / 8), 256),
+        );
+        for &(weight, output, m) in projections {
+            assert!(m.is_multiple_of(16));
             self.run(
                 e,
-                "q4k_pack",
-                &[input, &self.packed],
-                [k, 0, n, 0],
-                (k / 128, tiles, 256),
+                name,
+                &[weight, &self.packed, output],
+                [k, m, n, 0],
+                (m / 16, groups, 256),
             );
-        }
-        for &(weight, output, m) in projections {
-            assert!(m.is_multiple_of(32));
-            let (name, grid) = if n <= 2 {
-                ("q4k_mv_split", (m / 8, n, 128))
-            } else if n <= 8 {
-                ("q4k_verify", (m / 16, 1, 256))
-            } else if n <= 16 || m <= 1024 {
-                ("q4k_short", (m / 16, n.div_ceil(16), 256))
-            } else {
-                ("q4k_prefill", (m / 32, n.div_ceil(16), 32))
-            };
-            let src = if n <= 2 { input } else { &self.packed };
-            self.run(e, name, &[weight, src, output], [k, m, n, 0], grid);
         }
     }
     pub fn finish(c: &CommandBufferRef) -> Result<()> {
@@ -378,17 +441,12 @@ impl Model {
                     [n, pos, local as usize, 0],
                     (n, 1, 256),
                 );
-                let (attention, groups) = if n >= 32 {
-                    ("glimmer_attention_prefill", 2)
-                } else {
-                    ("glimmer_attention", 32)
-                };
                 gpu.run(
                     e,
-                    attention,
+                    "glimmer_attention_pair",
                     &[&self.q, &l.key, &l.val, &self.gate, &self.att],
                     [n, pos, if local { 2048 } else { 0 }, 1],
-                    (groups, n, 128),
+                    (16, n, 256),
                 );
                 gpu.mm(e, [&w["attn_output"], &self.att, &self.z], 4096, D, n);
                 norm(&self.z, &w["post_attention_norm"], &self.x, 2);
@@ -440,5 +498,93 @@ impl Model {
             Gpu::finish(c)?;
             self.argmax.read(outputs)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_tensor_at_offset_and_rejects_short_file() -> Result<()> {
+        use crate::gguf::Tensor;
+        use std::io::Write;
+        let gpu = Gpu::new()?;
+        let mut file = tempfile::tempfile()?;
+        file.write_all(&[0; 32])?;
+        file.write_all(&[1, 2, 3, 4])?;
+        let tensor = Tensor {
+            offset: 32,
+            dims: vec![1],
+            kind: 0,
+            bytes: 4,
+        };
+        let gguf = Gguf {
+            file,
+            tensors: HashMap::from([("norm".into(), tensor)]),
+            meta: HashMap::new(),
+        };
+        let buf = gpu.upload(&gguf, "norm", &[1], 0)?;
+        // No command has used this buffer.
+        let bytes = unsafe { std::slice::from_raw_parts(buf.contents().cast::<u8>(), 4) };
+        assert_eq!(bytes, [1, 2, 3, 4]);
+        gguf.file.set_len(35)?;
+        assert!(gpu.upload(&gguf, "norm", &[1], 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_tiles_match_standard_matrix_path() -> Result<()> {
+        // K exceeds one pass over the eight partitions and the final
+        // conversion group is partial.
+        const K: usize = 11 * 256;
+        const M: usize = 1056;
+        let mut gpu = Gpu::new()?;
+        let blocks = M * (K / 256);
+        let weights = gpu.alloc(blocks * 144);
+        let input = gpu.alloc(BATCH * K * 4);
+        let expected = gpu.alloc(BATCH * M * 4);
+        let actual = gpu.alloc(BATCH * M * 4);
+        let mut state = 12345_u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        };
+        // Shared buffers, initialized before the first command.
+        unsafe {
+            let bytes =
+                std::slice::from_raw_parts_mut(weights.contents().cast::<u8>(), blocks * 144);
+            for block in bytes.as_chunks_mut::<144>().0 {
+                // Finite half bases, plus random scales, minima and codes.
+                block[..4].copy_from_slice(&[next(), 0x15, next(), 0x1b]);
+                for byte in &mut block[4..] {
+                    *byte = next();
+                }
+            }
+            let values = std::slice::from_raw_parts_mut(input.contents().cast::<f32>(), BATCH * K);
+            for value in values {
+                *value = (f32::from(next()) - 128.) / 128.;
+            }
+        }
+        let prepared = gpu.prepare(&weights, K, M)?;
+        assert_eq!(prepared.length(), (blocks * 160) as u64);
+        for n in [1, 2, 3, 7, 8, 9, 16, 17, 37, 128] {
+            let command = gpu.queue.new_command_buffer();
+            let encoder = command.new_compute_command_encoder();
+            // Pad the baseline to force the matrix kernel for one or two rows.
+            gpu.prepared = false;
+            gpu.mm(encoder, [&weights, &input, &expected], K, M, n.max(3));
+            gpu.prepared = true;
+            gpu.mm(encoder, [&prepared, &input, &actual], K, M, n);
+            encoder.end_encoding();
+            Gpu::finish(command)?;
+            let read = |buf: &Buffer| unsafe {
+                std::slice::from_raw_parts(buf.contents().cast::<f32>(), n * M)
+            };
+            for (i, (a, b)) in read(&actual).iter().zip(read(&expected)).enumerate() {
+                assert!(a.is_finite() && a == b, "N={n}, output {i}: {a} vs {b}");
+            }
+        }
+        Ok(())
     }
 }

@@ -1,6 +1,6 @@
 # EmberKV
 
-This branch also includes [EmberKV Native](native/README.md), a standalone Rust and Metal backend. See the [side-by-side benchmark](native/TUNING.md).
+This branch also includes [EmberKV Native](native/README.md), a standalone Rust and Metal backend. See the [latest Apple Silicon benchmark](native/SILICON.md) and the [earlier four-engine comparison](native/TUNING.md).
 
 **A local inference engine for Meta Muse Glimmer 1.5 on Apple Silicon.**
 

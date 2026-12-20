@@ -1,0 +1,11 @@
+n=1 position=384 window=0 base=0.1006 ms pair=0.0455 ms tiled=0.2829 ms
+n=1 position=2048 window=2048 base=0.1658 ms pair=0.0555 ms tiled=0.3979 ms
+n=8 position=384 window=0 base=0.0390 ms pair=0.0290 ms tiled=0.0691 ms
+n=8 position=2048 window=2048 base=0.1998 ms pair=0.1263 ms tiled=0.2740 ms
+n=32 position=384 window=0 base=0.1332 ms pair=0.0932 ms tiled=0.1273 ms
+n=32 position=2048 window=2048 base=0.7977 ms pair=0.4290 ms tiled=0.5219 ms
+n=128 position=384 window=0 base=0.5544 ms pair=0.3901 ms tiled=0.4577 ms
+n=128 position=2048 window=2048 base=3.1493 ms pair=1.6577 ms tiled=1.7942 ms
+n=8 position=768 window=0 base=0.0767 ms pair=0.0520 ms tiled=0.1154 ms
+n=8 position=8192 window=0 base=0.7814 ms pair=0.5076 ms tiled=1.0760 ms
+n=8 position=8192 window=2048 base=0.1992 ms pair=0.1264 ms tiled=0.2735 ms

@@ -1,0 +1,18 @@
+[
+  {
+    "load": "direct",
+    "seconds": 4.151
+  },
+  {
+    "load": "mapped",
+    "seconds": 16.485
+  },
+  {
+    "load": "mapped",
+    "seconds": 21.289
+  },
+  {
+    "load": "direct",
+    "seconds": 4.234
+  }
+]

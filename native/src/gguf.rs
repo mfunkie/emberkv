@@ -59,7 +59,7 @@ impl Value {
 }
 
 pub struct Gguf {
-    pub data: Mmap,
+    pub file: File,
     pub tensors: HashMap<String, Tensor>,
     pub meta: HashMap<String, Value>,
 }
@@ -78,7 +78,7 @@ impl Gguf {
             .parse()
             .with_context(|| format!("Invalid GGUF file {}", path.display()))?;
         Ok(Self {
-            data,
+            file,
             tensors,
             meta,
         })

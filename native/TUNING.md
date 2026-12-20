@@ -1,5 +1,7 @@
 # EmberKV Native Metal benchmark
 
+This report describes commit `1c75c5c`. See the [next Apple Silicon tests](SILICON.md) for the direct loader, paired attention and optional weight conversion.
+
 Apple M4 Pro, 48 GB unified memory. Glimmer 1.5 30B. 19 December 2026.
 
 The optimized native engine processed 39.5% more prompt tokens per second and 80.8% more output tokens per second than the original native build. Median request time fell by 4.63 seconds. The [initial benchmark](RESULTS.md) records the earlier implementation.

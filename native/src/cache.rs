@@ -74,7 +74,10 @@ impl Store {
         let mut hash = blake3::Hasher::new();
         hash.update(MAGIC);
         model_identity(&mut hash, model_path)?;
-        hash.update(&[u8::from(draft_path.is_some())]);
+        hash.update(&[
+            u8::from(draft_path.is_some()),
+            u8::from(crate::gpu::prepare_weights()),
+        ]);
         if let Some(draft_path) = draft_path {
             model_identity(&mut hash, draft_path)?;
             hash.update(blake3::hash(include_bytes!("draft.metal")).as_bytes());

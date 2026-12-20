@@ -133,6 +133,127 @@ kernel void glimmer_attention(
     }
 }
 
+// Dispatch 16 query-head pairs per token, with eight SIMD groups per threadgroup.
+// Buffer bindings and parameters match glimmer_attention.
+kernel void glimmer_attention_pair(
+    device const float4 *queries [[buffer(0)]],
+    device const half4 *key_cache [[buffer(1)]],
+    device const half4 *value_cache [[buffer(2)]],
+    device const float4 *gate [[buffer(3)]],
+    device float4 *result [[buffer(4)]],
+    constant uint4 &params [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint heads = 2;
+    constexpr uint width = 16;
+    constexpr uint dimensions = 32 / width;
+    constexpr uint parts = 8 * dimensions;
+    constexpr float attention_scale = 0.08838834764831845f; // 1/sqrt(128)
+    const uint partition = simd * dimensions + lane / width;
+    const uint column = lane % width;
+    const uint end = params.y + group.y + 1;
+    const uint start = params.z > 0 && end > params.z ? end - params.z : 0;
+    const uint first_head = group.x * heads;
+    const uint kv_head = first_head / 16;
+    const uint query_base = (group.y * 32 + first_head) * 32;
+    float4 query[heads][dimensions];
+    float4 numerator[heads][dimensions] = {};
+    float anchor[heads];
+    float denominator[heads] = {};
+    #pragma unroll
+    for (uint h = 0; h < heads; h++) {
+        #pragma unroll
+        for (uint d = 0; d < dimensions; d++) {
+            query[h][d] = queries[query_base + h * 32 + d * width + column] * attention_scale;
+        }
+        anchor[h] = -INFINITY;
+    }
+
+    // Both query heads share each key and value vector. Each half of a SIMD
+    // group handles a separate key partition.
+    const uint steps = (end - start) / parts;
+    const bool has_tail = (end - start) % parts != 0;
+    #pragma unroll
+    for (uint phase = 0; phase < 2; phase++) {
+        for (uint step = phase == 0 ? 0 : steps; step < (phase == 0 ? steps : steps + has_tail); step++) {
+            const uint key = start + partition + step * parts;
+            const bool valid = phase == 0 || key < end;
+            const uint safe_key = phase == 0 ? key : min(key, end - 1);
+            const uint slot = params.z ? safe_key % 4096 : safe_key;
+            const uint index = (slot * 2 + kv_head) * 32 + column;
+            float4 k[dimensions], v[dimensions];
+            #pragma unroll
+            for (uint d = 0; d < dimensions; d++) {
+                k[d] = float4(key_cache[index + d * width]);
+                v[d] = float4(value_cache[index + d * width]);
+            }
+            #pragma unroll
+            for (uint h = 0; h < heads; h++) {
+                float score = 0;
+                #pragma unroll
+                for (uint d = 0; d < dimensions; d++) {
+                    score += dot(query[h][d], k[d]);
+                }
+                #pragma unroll
+                for (uint offset = width / 2; offset > 0; offset /= 2) {
+                    score += simd_shuffle_xor(score, offset);
+                }
+                // The smaller term in each update needs the exponential.
+                const float difference = anchor[h] - score;
+                const float decay = fast::exp(-abs(difference));
+                const bool raise = valid && difference < 0.0f;
+                const float retain = raise ? decay : 1.0f;
+                const float add = valid ? (raise ? 1.0f : decay) : 0.0f;
+                denominator[h] = fma(denominator[h], retain, add);
+                #pragma unroll
+                for (uint d = 0; d < dimensions; d++) {
+                    numerator[h][d] = fma(v[d], float4(add), numerator[h][d] * retain);
+                }
+                anchor[h] = raise ? score : anchor[h];
+            }
+        }
+    }
+
+    threadgroup float anchors[heads][parts];
+    threadgroup float denominators[heads][parts];
+    threadgroup float4 numerators[heads][parts][32];
+    #pragma unroll
+    for (uint h = 0; h < heads; h++) {
+        if (column == 0) {
+            anchors[h][partition] = anchor[h];
+            denominators[h][partition] = denominator[h];
+        }
+        #pragma unroll
+        for (uint d = 0; d < dimensions; d++) {
+            numerators[h][partition][d * width + column] = numerator[h][d];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // One SIMD group per query head combines its partition states.
+    if (simd < heads) {
+        const uint h = simd;
+        const float partial_anchor = lane < parts ? anchors[h][lane] : -INFINITY;
+        const float maximum = simd_max(partial_anchor);
+        const float scale = fast::exp(partial_anchor - maximum);
+        const float partial_total = lane < parts ? denominators[h][lane] * scale : 0.0f;
+        const float total = simd_sum(partial_total);
+        float4 output(0);
+        #pragma unroll
+        for (uint p = 0; p < parts; p++) {
+            output = fma(numerators[h][p][lane], float4(simd_shuffle(scale, p)), output);
+        }
+        const uint index = query_base + h * 32 + lane;
+        output /= total;
+        if (params.w != 0) {
+            output /= 1.0f + exp(-gate[index]);
+        }
+        result[index] = output;
+    }
+}
+
 // Share each KV tile across all 16 query heads in one group.
 // Grid: (2 KV heads, token count). Group: 128 threads, four SIMD groups.
 // Bindings and parameters match glimmer_attention.
