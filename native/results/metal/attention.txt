@@ -1,0 +1,8 @@
+n=1 position=384 window=0 base=0.1010 ms tiled=0.2835 ms
+n=1 position=2048 window=2048 base=0.2782 ms tiled=0.6760 ms
+n=8 position=384 window=0 base=0.0391 ms tiled=0.0693 ms
+n=8 position=2048 window=2048 base=0.1996 ms tiled=0.2751 ms
+n=32 position=384 window=0 base=0.1319 ms tiled=0.1281 ms
+n=32 position=2048 window=2048 base=0.7965 ms tiled=0.5253 ms
+n=128 position=384 window=0 base=0.5543 ms tiled=0.4585 ms
+n=128 position=2048 window=2048 base=3.1274 ms tiled=1.8014 ms

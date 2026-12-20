@@ -2,7 +2,7 @@
 
 This experimental Rust executable runs the Glimmer 1.5 30B Q4_K model on Apple Silicon. It reads the same GGUF files as EmberKV. Its production path uses no llama.cpp, ggml or C++ bridge. Rust schedules Metal commands directly. The separate test oracle uses llama.cpp.
 
-[Benchmark results](RESULTS.md) · [Model and project credits](../CREDITS.md)
+[Metal benchmark](TUNING.md) · [Initial results](RESULTS.md) · [Model and project credits](../CREDITS.md)
 
 ## Start from the repository root
 
@@ -41,16 +41,18 @@ The server can also save the system prompt and tool definitions automatically. A
 
 - [GGUF](src/gguf.rs) checks the directory, row widths, offsets and tensor bounds. It maps the model file and copies each required tensor into a shared Metal buffer.
 - [GPU execution](src/gpu.rs) runs 52 blocks with 32 query heads and two KV heads. Local layers use adjacent-pair RoPE. Every fourth layer uses global attention without RoPE.
-- [Quantized projections](src/quant.metal) use packed Q4_K matrix-vector operations and SIMD matrix tiles. The tiled path uses half precision operands and float accumulation. Results can differ from other kernels.
+- [Quantized projections](src/quant.metal) use packed Q4_K matrix-vector operations and SIMD matrix tiles. [One or two tokens](src/mv.metal) use a matrix-vector kernel. [Larger batches](src/project.metal) reuse packed activations across projections. The matrix path uses FP16 operands and FP32 sums. Results can differ from other kernels.
+- [Token selection](src/argmax.metal) reduces each block of 4,096 target logits on the GPU. The [CPU](src/argmax.rs) selects the winner from 50 candidates per token. Equal scores favor the lowest token ID.
 - [Attention](src/attention.metal) uses online softmax, a sigmoid output gate and an FP16 cache. Local layers use a 4,096-row circular buffer for a 2,048-token window. Global buffers grow on demand.
 - [DFlash2](src/draft.rs) projects five target residuals into a five-layer draft model. Metal computes the convolutions and draft attention. The CPU selects proposals from 16 candidates per position. The target verifies the full block. A mismatch discards the rest of that block.
-- [Persistence](src/cache.rs) stores global rows and the latest local window for both models. The loader checks the prefix, model identity, code fingerprint and checksum before it writes to Metal memory.
+- [Persistence](src/cache.rs) stores global rows and the latest local window for both models. The loader checks the prefix, model identity, code fingerprint and checksum before it writes to Metal memory. The new kernels use a new cache directory. The first request must rebuild any prefixes from a previous version.
 
 ## Verify
 
 ```sh
 cargo test --release --locked --manifest-path native/Cargo.toml
 native/quant-test/run.sh
+native/mv-test/run.sh
 native/attn-test/check.sh
 otool -L native/target/release/emberkv-native
 native/reference.sh

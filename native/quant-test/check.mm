@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <random>
 #include <vector>
 
@@ -51,9 +52,20 @@ static Quantized make_weights(id<MTLDevice> device, size_t rows, size_t columns,
 
 static double run(id<MTLCommandQueue> queue, id<MTLComputePipelineState> ps,
                   id<MTLBuffer> weights, id<MTLBuffer> input, id<MTLBuffer> output,
-                  std::array<uint32_t, 4> params, MTLSize groups, MTLSize threads) {
+                  std::array<uint32_t, 4> params, MTLSize groups, MTLSize threads,
+                  id<MTLComputePipelineState> pack = nil, id<MTLBuffer> workspace = nil) {
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    if (pack) {
+        [ce setComputePipelineState:pack];
+        [ce setBuffer:input offset:0 atIndex:0];
+        [ce setBuffer:workspace offset:0 atIndex:1];
+        [ce setBytes:params.data() length:sizeof(params) atIndex:2];
+        const auto tiles = params[2] <= 8 ? 1 : (params[2] + 15) / 16 * 2;
+        [ce dispatchThreadgroups:MTLSizeMake(params[0] / 128, tiles, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        input = workspace;
+    }
     [ce setComputePipelineState:ps];
     [ce setBuffer:weights offset:0 atIndex:0];
     [ce setBuffer:input offset:0 atIndex:1];
@@ -77,29 +89,57 @@ int main(int argc, char **argv) {
         NSError *error = nil;
         NSString *path = [NSString stringWithUTF8String:"native/src/quant.metal"];
         NSString *src = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&error];
+        for (NSString *file in @[@"native/src/project.metal", @"native/src/mv.metal"]) {
+            NSString *extra = [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:&error];
+            if (!extra) return 1;
+            src = [src stringByAppendingFormat:@"\n%@", extra];
+        }
         id<MTLLibrary> library = src ? [device newLibraryWithSource:src options:nil error:&error] : nil;
         if (!library) {
             fprintf(stderr, "%s\n", error.localizedDescription.UTF8String);
             return 1;
         }
-        id<MTLComputePipelineState> mv = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"q4k_mv"] error:&error];
-        id<MTLComputePipelineState> mm = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"q4k_mm"] error:&error];
-        id<MTLComputePipelineState> embed = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"q4k_embed"] error:&error];
-        id<MTLComputePipelineState> mm32x8 = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"q4k_mm_32x8"] error:&error];
-        id<MTLComputePipelineState> mm32x32 = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"q4k_mm_32x32"] error:&error];
-        id<MTLComputePipelineState> hv16 = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"q4k_mv_h16"] error:&error];
-        if (!mv || !hv16 || !mm || !mm32x8 || !mm32x32 || !embed) {
-            fprintf(stderr, "%s\n", error.localizedDescription.UTF8String);
-            return 1;
-        }
-
-        const bool bench = argc > 1;
-        const uint32_t k = bench ? 6656 : 768;
-        const uint32_t m = bench ? 19968 : 43;
-        auto weights = make_weights(device, m, k, !bench);
-        auto checks = bench ? std::vector<uint32_t>{1, 8, 128} : std::vector<uint32_t>{1, 5, 16, 19, 32, 37};
-
+        auto pipeline = [&](NSString *name) {
+            NSError *err = nil;
+            id<MTLFunction> f = [library newFunctionWithName:name];
+            id<MTLComputePipelineState> ps = f ? [device newComputePipelineStateWithFunction:f error:&err] : nil;
+            if (!ps) {
+                fprintf(stderr, "Failed to compile %s: %s\n", name.UTF8String, err.localizedDescription.UTF8String);
+                exit(1);
+            }
+            return ps;
+        };
+        const auto embed = pipeline(@"q4k_embed");
+        const auto pack = pipeline(@"q4k_pack");
+        struct Kernel {
+            const char *name;
+            uint32_t dm, dn, threads;
+            bool packed;
+        };
+        const Kernel kernels[] = {
+            {"q4k_mv", 4, 1, 128, false},
+            {"q4k_mv_h16", 8, 1, 128, false},
+            {"q4k_mv_split", 8, 1, 128, false},
+            {"q4k_mm_32x8", 32, 8, 128, false},
+            {"q4k_mm", 32, 16, 128, false},
+            {"q4k_mm_32x32", 32, 32, 128, false},
+            {"q4k_verify", 16, 8, 256, true},
+            {"q4k_short", 16, 16, 256, true},
+            {"q4k_prefill", 32, 16, 32, true},
+        };
+        NSMutableArray<id<MTLComputePipelineState>> *pipelines = [NSMutableArray array];
+        for (auto &kernel : kernels) [pipelines addObject:pipeline(@(kernel.name))];
+        const bool bench = argc > 1 && !strcmp(argv[1], "bench");
+        const uint32_t k = argc > 2 ? std::atoi(argv[2]) : (bench ? 6656 : 768);
+        const uint32_t width = bench ? (argc > 3 ? std::atoi(argv[3]) : 19968) : 64;
+        if (!k || k % 256 || !width || width % 32) return 1;
+        if (!bench) printf("CPU reference K=%u\n", k);
+        auto weights = make_weights(device, width, k, !bench);
+        const auto checks = bench ? std::vector<uint32_t>{1, 8, 16, 128}
+            : std::vector<uint32_t>{1, 2, 3, 5, 7, 8, 9, 16, 19, 32, 37, 127, 128};
         for (uint32_t n : checks) {
+            const uint32_t m = width;
+            id<MTLBuffer> workspace = [device newBufferWithLength:((n+15)/16)*16*k*2 options:MTLResourceStorageModeShared];
             id<MTLBuffer> x = [device newBufferWithLength:n * k * sizeof(float) options:MTLResourceStorageModeShared];
             id<MTLBuffer> y = [device newBufferWithLength:n * m * sizeof(float) options:MTLResourceStorageModeShared];
             auto *inputs = static_cast<float *>(x.contents);
@@ -107,29 +147,45 @@ int main(int argc, char **argv) {
             std::mt19937 gen(19);
             for (size_t i = 0; i < size_t(n) * k; ++i) inputs[i] = (int(gen() % 4000) - 2000) / 3000.f;
 
-            for (unsigned kernel=0; kernel<5; ++kernel) {
-                const bool tiled = kernel > 0 && kernel < 4;
-                if (bench && !tiled && n != 1) continue;
-                const char *label = std::array{"mv", "mm", "mm32x8", "mm32x32", "mv_h16"}[kernel];
-                const auto dm = std::array{4, 32, 32, 32, 8}[kernel];
-                const auto dn = std::array{1, 16, 8, 32, 1}[kernel];
-                const MTLSize groups = MTLSizeMake((m+dm-1)/dm,(n+dn-1)/dn,1);
-                id<MTLComputePipelineState> pipeline = @[mv, mm, mm32x8, mm32x32, hv16][kernel];
-                auto time = run(queue, pipeline, weights.buffer, x, y, {k, m, n, 0}, groups, MTLSizeMake(128,1,1));
-                if (bench) {
-                    if (n == 128 && !tiled) continue;
-                    time = 100;
-                    for (int rep=0; rep<3; ++rep) {
-                        time = std::min(time, run(queue, pipeline, weights.buffer, x, y, {k, m, n, 0}, groups, MTLSizeMake(128,1,1)));
-                    }
-                    printf("q4k_%s n=%u m=%u k=%u %.3f ms\n", label, n, m, k, time * 1000);
-                    continue;
+            std::vector<unsigned> active;
+            for (unsigned i = 0; i < std::size(kernels); ++i) {
+                const auto &kernel = kernels[i];
+                if (kernel.packed && ((n <= 8) != (kernel.dn == 8))) continue;
+                if (kernel.dn == 1 && n > 2) continue;
+                if (bench && (n <= 2) != (kernel.dn == 1)) continue;
+                active.push_back(i);
+            }
+            auto launch = [&](unsigned i) {
+                const auto &v = kernels[i];
+                // Keep odd output widths in the legacy and vector-kernel checks.
+                const uint32_t rows = bench || v.packed ? m : 43;
+                const MTLSize groups = MTLSizeMake((rows+v.dm-1)/v.dm, (n+v.dn-1)/v.dn, 1);
+                return run(queue, pipelines[i], weights.buffer, x, y, {k, rows, n, 0}, groups,
+                           MTLSizeMake(v.threads,1,1), v.packed ? pack : nil, workspace);
+            };
+            if (bench) {
+                std::vector<double> times[std::size(kernels)];
+                for (auto i : active) launch(i);
+                for (int pass=0; pass<9; ++pass) {
+                    std::shuffle(active.begin(), active.end(), gen);
+                    for (auto i : active) times[i].push_back(launch(i));
                 }
-
+                for (auto i : active) {
+                    std::sort(times[i].begin(), times[i].end());
+                    printf("%s n=%u m=%u k=%u %.4f ms (median, 9 samples)\n",
+                           kernels[i].name, n, m, k, times[i][4]*1000);
+                }
+                continue;
+            }
+            for (auto i : active) {
+                const auto &kernel = kernels[i];
+                const uint32_t rows = kernel.packed ? width : 43;
+                std::fill_n(outputs, n * m, NAN);
+                launch(i);
                 double max_error = 0;
                 double max_ratio = 0;
                 for (size_t row = 0; row < n; ++row) {
-                    for (size_t col = 0; col < m; ++col) {
+                    for (size_t col = 0; col < rows; ++col) {
                         double expected = 0;
                         double scale = 0;
                         for (size_t d = 0; d < k; ++d) {
@@ -137,24 +193,26 @@ int main(int argc, char **argv) {
                             expected += product;
                             scale += product * product;
                         }
-                        const double err = fabs(expected - outputs[row * m + col]);
+                        const double err = fabs(expected - outputs[row * rows + col]);
+                        if (!std::isfinite(err)) return 1;
                         max_error = std::max(max_error, err);
                         max_ratio = std::max(max_ratio, err / sqrt(scale));
                     }
                 }
-                printf("q4k_%s n=%u maximum error %.6f scaled %.6f\n", label, n, max_error, max_ratio);
-                if (!(max_ratio < (tiled ? 0.002 : 0.000003))) return 1;
+                printf("%s n=%u maximum error %.6f scaled %.6f\n", kernel.name, n, max_error, max_ratio);
+                if (!(max_ratio < (kernel.dn > 1 ? 0.002 : 0.000003))) return 1;
             }
         }
         if (bench) return 0;
 
+        const uint32_t m = 43;
         uint32_t ids[] = {m - 1, 0, 7};
         id<MTLBuffer> x = [device newBufferWithBytes:ids length:sizeof(ids) options:MTLResourceStorageModeShared];
         id<MTLBuffer> y = [device newBufferWithLength:3 * k * sizeof(float) options:MTLResourceStorageModeShared];
         run(queue, embed, weights.buffer, x, y, {k, m, 3, 0}, MTLSizeMake(k / 256,3,1), MTLSizeMake(256,1,1));
         auto *outputs = static_cast<float *>(y.contents);
         for (size_t i = 0; i < 3 * k; ++i) {
-            if (fabs(outputs[i] - weights.reference[ids[i / k] * k + i % k]) > 2e-6) return 1;
+            if (!(fabs(outputs[i] - weights.reference[ids[i / k] * k + i % k]) <= 2e-6)) return 1;
         }
         puts("q4k_embed exact within 2e-6");
     }

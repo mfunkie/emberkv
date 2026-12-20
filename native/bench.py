@@ -29,6 +29,7 @@ def suite(name):
         "meta": "../glimmer",
         "current": "./run-kv",
         "native": "./run-native-kv",
+        "before": "./target/native-before",
         "direct": "./run-native",
         "plain": "./run",
     }[name]
@@ -53,6 +54,9 @@ def suite(name):
             "GGML_METAL_Q4_K_PACKED_MMA",
         ):
             env.pop(key, None)
+        if name == "before":
+            # Run a saved native release with the same profile as run-native-kv.
+            env.update(PERSIST_KV="1", DRAFT="7", LOOKUP="1", CONTEXT="1048560")
         start = time.perf_counter()
         server = subprocess.Popen([command, "serve"], stdout=log, stderr=log, env=env)
         try:

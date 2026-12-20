@@ -1,5 +1,6 @@
 #[path = "../../src/api.rs"]
 mod api;
+mod argmax;
 mod cache;
 mod draft;
 mod gguf;
@@ -140,6 +141,7 @@ impl Engine {
         let mut next = 0;
         let begin = Instant::now();
         let mut write_ms = 0.;
+        let mut checkpoint = None;
         if let Some(store) = &self.store {
             let mut cut = n.saturating_sub(33);
             if cached < 256 && tools.as_array().is_some_and(|v| !v.is_empty()) {
@@ -151,15 +153,7 @@ impl Engine {
                 }
             }
             if cut >= 256 && cut >= cached + 128 {
-                for chunk in ids[cached..cut].chunks(gpu::BATCH) {
-                    self.model.eval(chunk, self.history.len(), 0)?;
-                    self.history.extend_from_slice(chunk);
-                }
-                let save = Instant::now();
-                if let Err(err) = store.save(&self.model, &self.history) {
-                    eprintln!("Cache write failed: {err}");
-                }
-                write_ms = save.elapsed().as_secs_f64() * 1000.;
+                checkpoint = Some((store, cut));
             }
         }
         for chunk in ids[self.history.len()..].chunks(gpu::BATCH) {
@@ -168,6 +162,19 @@ impl Engine {
                 .model
                 .eval(chunk, pos, usize::from(pos + chunk.len() == n))?;
             self.history.extend_from_slice(chunk);
+            // Causal attention makes earlier rows independent of later tokens.
+            // Save just the prefix when a batch crosses the cut. The 4096-row
+            // ring still contains its full 2048-row window (BATCH <= 2048).
+            if let Some((store, cut)) = checkpoint {
+                if self.history.len() >= cut {
+                    let save = Instant::now();
+                    if let Err(err) = store.save(&self.model, &ids[..cut]) {
+                        eprintln!("Cache write failed: {err}");
+                    }
+                    write_ms = save.elapsed().as_secs_f64() * 1000.;
+                    checkpoint = None;
+                }
+            }
             if let Some(&t) = out.first() {
                 next = t
             }

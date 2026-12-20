@@ -16,6 +16,7 @@ const KV_ROW_BYTES: usize = 512;
 const DRAFT_KV_ROW_BYTES: usize = 2048;
 const SWA_ROWS: usize = 2048;
 const RING_ROWS: usize = 4096;
+const _: () = assert!(crate::gpu::BATCH <= RING_ROWS - SWA_ROWS);
 const DIGEST_BYTES: usize = 32;
 const RETAIN: usize = 4;
 
@@ -83,7 +84,10 @@ impl Store {
         for code in [
             include_bytes!("gpu.rs").as_slice(),
             include_bytes!("quant.metal"),
+            include_bytes!("project.metal"),
+            include_bytes!("mv.metal"),
             include_bytes!("ops.metal"),
+            include_bytes!("argmax.metal"),
             include_bytes!("attention.metal"),
         ] {
             hash.update(blake3::hash(code).as_bytes());

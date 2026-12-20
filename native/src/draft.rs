@@ -217,19 +217,15 @@ impl Draft {
             n,
         );
         for layer in &self.layers {
-            gpu.mm(
+            gpu.project(
                 encoder,
-                [&layer.key_weight, &self.normalized, &self.key],
+                &self.normalized,
                 D,
-                KV_WIDTH,
                 n,
-            );
-            gpu.mm(
-                encoder,
-                [&layer.value_weight, &self.normalized, &self.value],
-                D,
-                KV_WIDTH,
-                n,
+                &[
+                    (&layer.key_weight, &self.key, KV_WIDTH),
+                    (&layer.value_weight, &self.value, KV_WIDTH),
+                ],
             );
             self.write_kv(gpu, encoder, layer, pos, n);
         }
@@ -273,26 +269,16 @@ impl Draft {
                     n,
                 );
                 self.conv(gpu, encoder, &self.normalized, &layer.attention_base, 0, n);
-                gpu.mm(
+                gpu.project(
                     encoder,
-                    [&layer.query, &self.convolved, &self.query],
+                    &self.convolved,
                     D,
-                    Q_WIDTH,
                     n,
-                );
-                gpu.mm(
-                    encoder,
-                    [&layer.key_weight, &self.convolved, &self.key],
-                    D,
-                    KV_WIDTH,
-                    n,
-                );
-                gpu.mm(
-                    encoder,
-                    [&layer.value_weight, &self.convolved, &self.value],
-                    D,
-                    KV_WIDTH,
-                    n,
+                    &[
+                        (&layer.query, &self.query, Q_WIDTH),
+                        (&layer.key_weight, &self.key, KV_WIDTH),
+                        (&layer.value_weight, &self.value, KV_WIDTH),
+                    ],
                 );
                 gpu.run(
                     encoder,
@@ -335,19 +321,15 @@ impl Draft {
                     n,
                 );
                 self.conv(gpu, encoder, &self.normalized, &layer.ffn_base, 0, n);
-                gpu.mm(
+                gpu.project(
                     encoder,
-                    [&layer.ffn_gate, &self.convolved, &self.gate],
+                    &self.convolved,
                     D,
-                    FF,
                     n,
-                );
-                gpu.mm(
-                    encoder,
-                    [&layer.ffn_up, &self.convolved, &self.up],
-                    D,
-                    FF,
-                    n,
+                    &[
+                        (&layer.ffn_gate, &self.gate, FF),
+                        (&layer.ffn_up, &self.up, FF),
+                    ],
                 );
                 gpu.run(
                     encoder,

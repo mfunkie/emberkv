@@ -1,0 +1,11 @@
+CPU reference passed for K=768 M=43 N=2
+K=6656 M=19968 q4k_mv_h16           0.366 ms   204 GB/s
+K=6656 M=19968 q4k_mv_split         0.305 ms   245 GB/s
+K=19968 M=6656 q4k_mv_h16           0.382 ms   196 GB/s
+K=19968 M=6656 q4k_mv_split         0.320 ms   233 GB/s
+K=6656 M=256 q4k_mv_h16           0.017 ms   56 GB/s
+K=6656 M=256 q4k_mv_split         0.011 ms   85 GB/s
+K=6656 M=4096 q4k_mv_h16           0.083 ms   184 GB/s
+K=6656 M=4096 q4k_mv_split         0.068 ms   226 GB/s
+K=4096 M=6656 q4k_mv_h16           0.081 ms   190 GB/s
+K=4096 M=6656 q4k_mv_split         0.066 ms   233 GB/s

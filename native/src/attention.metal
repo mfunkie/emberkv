@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 // Muse Glimmer 1.5 30B has 32 query heads and two key/value heads.
@@ -129,5 +130,147 @@ kernel void glimmer_attention(
             output /= 1.0f + exp(-gate[query_index]);
         }
         result[query_index] = output;
+    }
+}
+
+// Share each KV tile across all 16 query heads in one group.
+// Grid: (2 KV heads, token count). Group: 128 threads, four SIMD groups.
+// Bindings and parameters match glimmer_attention.
+kernel void glimmer_attention_prefill(
+    device const float *queries [[buffer(0)]],
+    device const half *key_cache [[buffer(1)]],
+    device const half *value_cache [[buffer(2)]],
+    device const float *gate [[buffer(3)]],
+    device float *result [[buffer(4)]],
+    constant uint4 &params [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]
+) {
+    const uint end = params.y + group.y + 1;
+    const uint start = params.z > 0 && end > params.z ? end - params.z : 0;
+    const uint query_base = (group.y * 32 + group.x * 16) * 128;
+    const uint kv_offset = group.x * 128;
+    const uint head_base = simd / 2 * 8;
+    const uint key_base = simd % 2 * 16;
+    const uint dim_base = simd % 2 * 64;
+
+    threadgroup half query_tile[16][128];
+    threadgroup half k_tile[32][128];
+    threadgroup half v_tile[32][128];
+    threadgroup float scores[16][32];
+    threadgroup half probabilities[16][32];
+    threadgroup float output_tile[16][128];
+    threadgroup float maximum[16];
+    threadgroup float denominator[16];
+    threadgroup float retention[16];
+
+    for (uint i = tid; i < 16 * 128; i += 128) {
+        query_tile[i / 128][i % 128] = half(queries[query_base + i] * glimmer_attn::attention_scale);
+    }
+    if (tid < 16) {
+        maximum[tid] = -INFINITY;
+        denominator[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float accumulators[16] = {};
+    for (uint first_key = start; first_key < end; first_key += 32) {
+        const uint key_count = min(end - first_key, 32u);
+        // Copy complete vectors, including the partial tile at a window boundary.
+        for (uint i = tid; i < 32 * 16; i += 128) {
+            const uint key = first_key + i / 16;
+            const uint slot = params.z ? key % 4096 : key;
+            const uint column = i % 16 * 8;
+            const uint index = slot * 256 + kv_offset + column;
+            if (i / 16 < key_count) {
+                *reinterpret_cast<threadgroup half4 *>(&k_tile[i / 16][column]) =
+                    *reinterpret_cast<device const half4 *>(key_cache + index);
+                *reinterpret_cast<threadgroup half4 *>(&k_tile[i / 16][column + 4]) =
+                    *reinterpret_cast<device const half4 *>(key_cache + index + 4);
+                *reinterpret_cast<threadgroup half4 *>(&v_tile[i / 16][column]) =
+                    *reinterpret_cast<device const half4 *>(value_cache + index);
+                *reinterpret_cast<threadgroup half4 *>(&v_tile[i / 16][column + 4]) =
+                    *reinterpret_cast<device const half4 *>(value_cache + index + 4);
+            } else {
+                *reinterpret_cast<threadgroup half4 *>(&k_tile[i / 16][column]) = half4(0);
+                *reinterpret_cast<threadgroup half4 *>(&k_tile[i / 16][column + 4]) = half4(0);
+                *reinterpret_cast<threadgroup half4 *>(&v_tile[i / 16][column]) = half4(0);
+                *reinterpret_cast<threadgroup half4 *>(&v_tile[i / 16][column + 4]) = half4(0);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 qk0 = make_filled_simdgroup_matrix<float, 8, 8>(0);
+        simdgroup_float8x8 qk1 = make_filled_simdgroup_matrix<float, 8, 8>(0);
+        #pragma unroll
+        for (uint d = 0; d < 128; d += 8) {
+            simdgroup_half8x8 q, k0, k1;
+            simdgroup_load(q, &query_tile[head_base][d], 128);
+            simdgroup_load(k0, &k_tile[key_base][d], 128, ulong2(0), true);
+            simdgroup_load(k1, &k_tile[key_base + 8][d], 128, ulong2(0), true);
+            simdgroup_multiply_accumulate(qk0, q, k0, qk0);
+            simdgroup_multiply_accumulate(qk1, q, k1, qk1);
+        }
+        simdgroup_store(qk0, &scores[head_base][key_base], 32);
+        simdgroup_store(qk1, &scores[head_base][key_base + 8], 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint r = 0; r < 4; ++r) {
+            const uint head = simd * 4 + r;
+            const float score = lane < key_count ? scores[head][lane] : -INFINITY;
+            const float next_maximum = max(maximum[head], simd_max(score));
+            const float keep = exp(maximum[head] - next_maximum);
+            const float probability = exp(score - next_maximum);
+            probabilities[head][lane] = half(probability);
+            const float total = simd_sum(probability);
+            if (lane == 0) {
+                maximum[head] = next_maximum;
+                denominator[head] = denominator[head] * keep + total;
+                retention[head] = keep;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Multiply each probability row by the shared value matrix.
+        simdgroup_float8x8 pv[8];
+        #pragma unroll
+        for (uint d = 0; d < 8; ++d) {
+            pv[d] = make_filled_simdgroup_matrix<float, 8, 8>(0);
+        }
+        #pragma unroll
+        for (uint key = 0; key < 32; key += 8) {
+            simdgroup_half8x8 p;
+            simdgroup_load(p, &probabilities[head_base][key], 32);
+            #pragma unroll
+            for (uint d = 0; d < 8; ++d) {
+                simdgroup_half8x8 v;
+                simdgroup_load(v, &v_tile[key][dim_base + d * 8], 128);
+                simdgroup_multiply_accumulate(pv[d], p, v, pv[d]);
+            }
+        }
+        #pragma unroll
+        for (uint d = 0; d < 8; ++d) {
+            simdgroup_store(pv[d], &output_tile[head_base][dim_base + d * 8], 128);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint head = 0; head < 16; ++head) {
+            accumulators[head] = fma(accumulators[head], retention[head], output_tile[head][tid]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma unroll
+    for (uint head = 0; head < 16; ++head) {
+        const uint index = query_base + head * 128 + tid;
+        float value = accumulators[head] / denominator[head];
+        if (params.w != 0) {
+            value /= 1.0f + exp(-gate[index]);
+        }
+        result[index] = value;
     }
 }

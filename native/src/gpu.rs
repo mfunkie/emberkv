@@ -11,6 +11,7 @@ const SHARED: MTLResourceOptions = MTLResourceOptions::StorageModeShared;
 pub struct Gpu {
     pub device: Device,
     pub queue: CommandQueue,
+    packed: Buffer,
     pipes: HashMap<String, ComputePipelineState>,
 }
 impl Gpu {
@@ -19,7 +20,10 @@ impl Gpu {
         let queue = device.new_command_queue();
         let src = [
             include_str!("quant.metal"),
+            include_str!("project.metal"),
+            include_str!("mv.metal"),
             include_str!("ops.metal"),
+            include_str!("argmax.metal"),
             include_str!("attention.metal"),
             include_str!("draft.metal"),
         ]
@@ -35,7 +39,11 @@ impl Gpu {
                 .map_err(|e| anyhow!(e))?;
             pipes.insert(name, p);
         }
+        // The draft feature projection has the widest input. Commands in a
+        // serial encoder may reuse this workspace after each projection.
+        let packed = device.new_buffer((BATCH * 5 * D * 2) as u64, SHARED);
         Ok(Self {
+            packed,
             device,
             queue,
             pipes,
@@ -81,16 +89,44 @@ impl Gpu {
         );
     }
     pub fn mm(&self, e: &ComputeCommandEncoderRef, b: [&Buffer; 3], k: usize, m: usize, n: usize) {
-        let (name, grid) = if n <= 2 {
-            ("q4k_mv_h16", (m.div_ceil(8), n, 128))
-        } else if n <= 8 {
-            ("q4k_mm_32x8", (m.div_ceil(32), 1, 128))
-        } else if n >= 32 {
-            ("q4k_mm_32x32", (m.div_ceil(32), n.div_ceil(32), 128))
-        } else {
-            ("q4k_mm", (m.div_ceil(32), n.div_ceil(16), 128))
-        };
-        self.run(e, name, &b, [k, m, n, 0], grid);
+        self.project(e, b[1], k, n, &[(b[0], b[2], m)]);
+    }
+
+    // Query/key/value and the two FFN expansions share the same activation.
+    // Pack it once for all consumers before reusing the workspace.
+    pub fn project(
+        &self,
+        e: &ComputeCommandEncoderRef,
+        input: &Buffer,
+        k: usize,
+        n: usize,
+        projections: &[(&Buffer, &Buffer, usize)],
+    ) {
+        assert!(k.is_multiple_of(256) && k <= 5 * D && n <= BATCH);
+        if n > 2 {
+            let tiles = if n <= 8 { 1 } else { 2 * n.div_ceil(16) };
+            self.run(
+                e,
+                "q4k_pack",
+                &[input, &self.packed],
+                [k, 0, n, 0],
+                (k / 128, tiles, 256),
+            );
+        }
+        for &(weight, output, m) in projections {
+            assert!(m.is_multiple_of(32));
+            let (name, grid) = if n <= 2 {
+                ("q4k_mv_split", (m / 8, n, 128))
+            } else if n <= 8 {
+                ("q4k_verify", (m / 16, 1, 256))
+            } else if n <= 16 || m <= 1024 {
+                ("q4k_short", (m / 16, n.div_ceil(16), 256))
+            } else {
+                ("q4k_prefill", (m / 32, n.div_ceil(16), 32))
+            };
+            let src = if n <= 2 { input } else { &self.packed };
+            self.run(e, name, &[weight, src, output], [k, m, n, 0], grid);
+        }
     }
     pub fn finish(c: &CommandBufferRef) -> Result<()> {
         c.commit();
@@ -125,6 +161,7 @@ pub struct Model {
     up: Buffer,
     ff: Buffer,
     logits: Buffer,
+    argmax: crate::argmax::Argmax,
     pub cap: usize,
     pub draft: Option<crate::draft::Draft>,
     features: Buffer,
@@ -227,6 +264,7 @@ impl Model {
             up: work(FF),
             ff: work(FF),
             logits: work(VOC),
+            argmax: crate::argmax::Argmax::new(&gpu),
             gpu,
         })
     }
@@ -312,14 +350,18 @@ impl Model {
                 let local = i % 4 != 3;
                 let w = &l.w;
                 norm(&self.x, &w["attn_norm"], &self.z, 1);
-                for (name, b, m) in [
-                    ("attn_q", &self.q, 4096),
-                    ("attn_k", &self.k, 256),
-                    ("attn_v", &self.v, 256),
-                    ("attn_gate", &self.gate, 4096),
-                ] {
-                    gpu.mm(e, [&w[name], &self.z, b], D, m, n);
-                }
+                gpu.project(
+                    e,
+                    &self.z,
+                    D,
+                    n,
+                    &[
+                        (&w["attn_q"], &self.q, 4096),
+                        (&w["attn_k"], &self.k, 256),
+                        (&w["attn_v"], &self.v, 256),
+                        (&w["attn_gate"], &self.gate, 4096),
+                    ],
+                );
                 for (a, b, h) in [(&self.q, "attn_q_norm", 32), (&self.k, "attn_k_norm", 2)] {
                     gpu.run(
                         e,
@@ -336,18 +378,28 @@ impl Model {
                     [n, pos, local as usize, 0],
                     (n, 1, 256),
                 );
+                let (attention, groups) = if n >= 32 {
+                    ("glimmer_attention_prefill", 2)
+                } else {
+                    ("glimmer_attention", 32)
+                };
                 gpu.run(
                     e,
-                    "glimmer_attention",
+                    attention,
                     &[&self.q, &l.key, &l.val, &self.gate, &self.att],
                     [n, pos, if local { 2048 } else { 0 }, 1],
-                    (32, n, 128),
+                    (groups, n, 128),
                 );
                 gpu.mm(e, [&w["attn_output"], &self.att, &self.z], 4096, D, n);
                 norm(&self.z, &w["post_attention_norm"], &self.x, 2);
                 norm(&self.x, &w["ffn_norm"], &self.z, 1);
-                gpu.mm(e, [&w["ffn_gate"], &self.z, &self.ff], D, FF, n);
-                gpu.mm(e, [&w["ffn_up"], &self.z, &self.up], D, FF, n);
+                gpu.project(
+                    e,
+                    &self.z,
+                    D,
+                    n,
+                    &[(&w["ffn_gate"], &self.ff, FF), (&w["ffn_up"], &self.up, FF)],
+                );
                 gpu.run(
                     e,
                     "swiglu",
@@ -382,27 +434,11 @@ impl Model {
                 );
                 gpu.mm(e, [&self.head, &self.z, &self.logits], D, VOC, outputs);
             }
+            // Positive scaling and tanh softcapping preserve the greedy order.
+            self.argmax.encode(gpu, e, &self.logits, outputs);
             e.end_encoding();
             Gpu::finish(c)?;
-            // Positive scaling and tanh softcapping preserve the greedy order.
-            let scores = unsafe {
-                std::slice::from_raw_parts(self.logits.contents().cast::<f32>(), outputs * VOC)
-            };
-            scores
-                .as_chunks::<VOC>()
-                .0
-                .iter()
-                .map(|row| {
-                    let mut best = 0;
-                    for (i, &value) in row.iter().enumerate() {
-                        if value > row[best] {
-                            best = i
-                        }
-                    }
-                    ensure!(row[best].is_finite(), "Invalid logits");
-                    Ok(best as u32)
-                })
-                .collect()
+            self.argmax.read(outputs)
         })
     }
 }

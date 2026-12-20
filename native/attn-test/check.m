@@ -4,8 +4,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-enum { head_dim = 128, q_heads = 32, kv_heads = 2, batches = 4 };
-enum { q_width = q_heads * head_dim, kv_width = kv_heads * head_dim, max_tokens = 4100 };
+enum { head_dim = 128, q_heads = 32, kv_heads = 2, batches = 32 };
+enum { q_width = q_heads * head_dim, kv_width = kv_heads * head_dim, max_tokens = 4096 + batches };
 
 static float sample(uint32_t index, uint32_t seed) {
     uint32_t bits = (index + seed) * 2654435761u;
@@ -104,7 +104,7 @@ static float reference_attention_error(
 
 static BOOL check(
     id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> library,
-    unsigned position, unsigned window, BOOL use_gate, BOOL rope
+    unsigned position, unsigned window, BOOL use_gate, BOOL rope, NSString *symbol
 ) {
     id<MTLBuffer> q = new_buffer(device, batches * q_width * sizeof(float));
     id<MTLBuffer> k = new_buffer(device, batches * kv_width * sizeof(float));
@@ -167,7 +167,7 @@ static BOOL check(
     [compute setBytes:kv_params length:sizeof(kv_params) atIndex:4];
     [compute dispatchThreads:MTLSizeMake(batches * kv_width, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-    [compute setComputePipelineState:pipeline(device, library, @"glimmer_attention")];
+    [compute setComputePipelineState:pipeline(device, library, symbol)];
     [compute setBuffer:q offset:0 atIndex:0];
     [compute setBuffer:kc offset:0 atIndex:1];
     [compute setBuffer:vc offset:0 atIndex:2];
@@ -175,7 +175,9 @@ static BOOL check(
     [compute setBuffer:result offset:0 atIndex:4];
     uint32_t attention_params[4] = {batches, position, window, use_gate};
     [compute setBytes:attention_params length:sizeof(attention_params) atIndex:5];
-    [compute dispatchThreadgroups:MTLSizeMake(q_heads, batches, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    const unsigned groups = [symbol isEqualToString:@"glimmer_attention_prefill"] ? kv_heads : q_heads;
+    [compute dispatchThreadgroups:MTLSizeMake(groups, batches, 1)
+             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     [compute endEncoding];
     [command commit];
     [command waitUntilCompleted];
@@ -199,12 +201,84 @@ static BOOL check(
     const float attention_error = reference_attention_error(
         result.contents, expected_q, gate.contents, expected_kc, expected_vc, position, window, use_gate
     );
-    printf("position=%u window=%u gate=%d rope=%d max_abs_error query=%g key=%g value=%g attention=%g\n",
-           position, window, use_gate, rope, q_error, k_error, value_error, attention_error);
+    printf("%s position=%u window=%u gate=%d rope=%d max_abs_error query=%g key=%g value=%g attention=%g\n",
+           symbol.UTF8String, position, window, use_gate, rope, q_error, k_error, value_error, attention_error);
     return q_error < 1e-4f && k_error < 0.0025f && value_error == 0 && attention_error < 0.001f;
 }
 
-int main(void) {
+static double measure(
+    id<MTLCommandQueue> queue, id<MTLComputePipelineState> state,
+    NSArray<id<MTLBuffer>> *buffers, uint32_t n, uint32_t position, uint32_t window,
+    unsigned groups
+) {
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> compute = [command computeCommandEncoder];
+    [compute setComputePipelineState:state];
+    for (unsigned i = 0; i < buffers.count; ++i) {
+        [compute setBuffer:buffers[i] offset:0 atIndex:i];
+    }
+    uint32_t params[4] = {n, position, window, 1};
+    [compute setBytes:params length:sizeof(params) atIndex:5];
+    [compute dispatchThreadgroups:MTLSizeMake(groups, n, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [compute endEncoding];
+    [command commit];
+    [command waitUntilCompleted];
+    if (command.status != MTLCommandBufferStatusCompleted) {
+        fprintf(stderr, "GPU command failed: %s\n", command.error.localizedDescription.UTF8String);
+        exit(1);
+    }
+    return (command.GPUEndTime - command.GPUStartTime) * 1000.0;
+}
+
+static double median(double *values, unsigned count) {
+    for (unsigned i = 1; i < count; ++i) {
+        for (unsigned j = i; j > 0 && values[j] < values[j - 1]; --j) {
+            double value = values[j];
+            values[j] = values[j - 1];
+            values[j - 1] = value;
+        }
+    }
+    return values[count / 2];
+}
+
+static void bench(
+    id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> library,
+    uint32_t n, uint32_t position, uint32_t window
+) {
+    id<MTLBuffer> q = new_buffer(device, n * q_width * sizeof(float));
+    id<MTLBuffer> gate = new_buffer(device, q.length);
+    id<MTLBuffer> result = new_buffer(device, q.length);
+    id<MTLBuffer> kc = new_buffer(device, (position + n) * kv_width * sizeof(_Float16));
+    id<MTLBuffer> vc = new_buffer(device, kc.length);
+    for (unsigned i = 0; i < n * q_width; ++i) {
+        ((float *)q.contents)[i] = sample(i, 2);
+        ((float *)gate.contents)[i] = sample(i, 3);
+    }
+    for (unsigned i = 0; i < (position + n) * kv_width; ++i) {
+        ((_Float16 *)kc.contents)[i] = (_Float16)sample(i, 6);
+        ((_Float16 *)vc.contents)[i] = (_Float16)sample(i, 7);
+    }
+    NSArray<id<MTLBuffer>> *buffers = @[q, kc, vc, gate, result];
+    id<MTLComputePipelineState> base = pipeline(device, library, @"glimmer_attention");
+    id<MTLComputePipelineState> tiled = pipeline(device, library, @"glimmer_attention_prefill");
+    enum { repeats = 9 };
+    double reference[repeats], candidate[repeats];
+    measure(queue, base, buffers, n, position, window, q_heads);
+    measure(queue, tiled, buffers, n, position, window, kv_heads);
+    for (unsigned i = 0; i < repeats; ++i) {
+        if (i % 2 == 0) {
+            reference[i] = measure(queue, base, buffers, n, position, window, q_heads);
+            candidate[i] = measure(queue, tiled, buffers, n, position, window, kv_heads);
+        } else {
+            candidate[i] = measure(queue, tiled, buffers, n, position, window, kv_heads);
+            reference[i] = measure(queue, base, buffers, n, position, window, q_heads);
+        }
+    }
+    printf("n=%u position=%u window=%u base=%.4f ms tiled=%.4f ms\n",
+        n, position, window, median(reference, repeats), median(candidate, repeats));
+}
+
+int main(int argc, char **argv) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> queue = [device newCommandQueue];
@@ -215,10 +289,23 @@ int main(void) {
             fprintf(stderr, "Metal library failed: %s\n", error.localizedDescription.UTF8String);
             return 1;
         }
-        BOOL full = check(device, queue, library, 0, 0, NO, NO);
-        BOOL gated = check(device, queue, library, 193, 0, YES, YES);
-        BOOL window = check(device, queue, library, 81, 7, NO, YES);
-        BOOL wrap = check(device, queue, library, 4094, 2048, YES, NO);
-        return full && gated && window && wrap ? 0 : 1;
+        if (argc > 1 && strcmp(argv[1], "bench") == 0) {
+            const unsigned sizes[] = {1, 8, 32, 128};
+            for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+                const unsigned n = sizes[i];
+                bench(device, queue, library, n, 384, 0);
+                bench(device, queue, library, n, 2048, 2048);
+            }
+            return 0;
+        }
+        BOOL full = check(device, queue, library, 0, 0, NO, NO, @"glimmer_attention");
+        BOOL gated = check(device, queue, library, 193, 0, YES, YES, @"glimmer_attention");
+        BOOL window = check(device, queue, library, 81, 7, NO, YES, @"glimmer_attention");
+        BOOL wrap = check(device, queue, library, 4094, 2048, YES, NO, @"glimmer_attention");
+        BOOL tiled = check(device, queue, library, 0, 0, NO, NO, @"glimmer_attention_prefill")
+            && check(device, queue, library, 193, 0, YES, YES, @"glimmer_attention_prefill")
+            && check(device, queue, library, 81, 7, NO, YES, @"glimmer_attention_prefill")
+            && check(device, queue, library, 4094, 2048, YES, NO, @"glimmer_attention_prefill");
+        return full && gated && window && wrap && tiled ? 0 : 1;
     }
 }

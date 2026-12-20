@@ -1,6 +1,6 @@
-# EmberKV Native benchmark
+# Initial EmberKV Native benchmark
 
-The native Rust and Metal backend runs the complete model. The current EmberKV backend retains a speed advantage on this Mac. Meta produced the most output tokens per second.
+These results describe the initial native backend at commit `cf727b4`. See the [Metal benchmark](TUNING.md) for the optimized kernels and a new comparison.
 
 ## Same prompts on an Apple M4 Pro with 48 GB
 
