@@ -1,5 +1,6 @@
 //! DFlash2 decoder for the Muse Glimmer 1.5 draft checkpoint.
 use crate::{
+    branches::{Candidates, Plan},
     gguf::{Gguf, Value},
     gpu::{Gpu, Model, BATCH, D, FF, VOC},
 };
@@ -66,8 +67,7 @@ pub struct Draft {
 }
 
 impl Draft {
-    pub fn new(gpu: &Gpu, cap: usize) -> Result<Self> {
-        let path = Path::new(crate::DRAFT_PATH);
+    pub fn new(gpu: &Gpu, cap: usize, path: &Path) -> Result<Self> {
         let model = Gguf::open(path)?;
         let meta = &model.meta;
         ensure!(
@@ -168,27 +168,29 @@ impl Draft {
         })
     }
 
-    fn write_kv(
+    fn cache_attention(
         &self,
         gpu: &Gpu,
         encoder: &ComputeCommandEncoderRef,
         layer: &DraftLayer,
         pos: usize,
         n: usize,
+        (heads, gaps): (usize, usize),
     ) {
         gpu.run(
             encoder,
-            "draft_qk_norm",
-            &[&self.key, &layer.key_norm],
-            [8, n, pos, 0],
-            (8, n, 32),
-        );
-        gpu.run(
-            encoder,
-            "draft_write_kv",
-            &[&self.key, &self.value, &layer.key, &layer.val],
-            [n, pos, 0, 0],
-            (n * (KV_WIDTH / 256), 1, 256),
+            "draft_cache_attention",
+            &[
+                &self.query,
+                &layer.query_norm,
+                &self.key,
+                &layer.key_norm,
+                &self.value,
+                &layer.key,
+                &layer.val,
+            ],
+            [heads, 0, pos, gaps],
+            (heads + 8, n, 32),
         );
     }
 
@@ -200,6 +202,7 @@ impl Draft {
         features: &Buffer,
         pos: usize,
         n: usize,
+        gaps: usize,
     ) {
         gpu.mm(
             encoder,
@@ -227,14 +230,21 @@ impl Draft {
                     (&layer.value_weight, &self.value, KV_WIDTH),
                 ],
             );
-            self.write_kv(gpu, encoder, layer, pos, n);
+            self.cache_attention(gpu, encoder, layer, pos, n, (0, gaps));
         }
     }
 
-    pub fn propose(&self, model: &Model, pos: usize, last: u32, count: usize) -> Result<Vec<u32>> {
+    pub fn propose(
+        &self,
+        model: &Model,
+        pos: usize,
+        last: u32,
+        count: usize,
+        tree: bool,
+    ) -> Result<(Vec<u32>, Plan)> {
         let count = count.min(BLOCK - 1).min(self.cap.saturating_sub(pos + 1));
         if count == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Plan::default()));
         }
         ensure!((last as usize) < VOC, "Invalid draft anchor token");
         let n = count + 1;
@@ -268,7 +278,14 @@ impl Draft {
                     FILTERS,
                     n,
                 );
-                self.conv(gpu, encoder, &self.normalized, &layer.attention_base, 0, n);
+                self.conv(
+                    gpu,
+                    encoder,
+                    &self.normalized,
+                    &layer.attention_base,
+                    false,
+                    n,
+                );
                 gpu.project(
                     encoder,
                     &self.convolved,
@@ -280,14 +297,7 @@ impl Draft {
                         (&layer.value_weight, &self.value, KV_WIDTH),
                     ],
                 );
-                gpu.run(
-                    encoder,
-                    "draft_qk_norm",
-                    &[&self.query, &layer.query_norm],
-                    [32, n, pos, 0],
-                    (32, n, 32),
-                );
-                self.write_kv(gpu, encoder, layer, pos, n);
+                self.cache_attention(gpu, encoder, layer, pos, n, (32, 0));
                 gpu.run(
                     encoder,
                     "draft_attention",
@@ -302,8 +312,7 @@ impl Draft {
                     D,
                     n,
                 );
-                self.conv(gpu, encoder, &self.mixed, &layer.attention_base, 1, n);
-                self.residual(gpu, encoder, n);
+                self.conv(gpu, encoder, &self.mixed, &layer.attention_base, true, n);
 
                 rms(
                     gpu,
@@ -320,7 +329,7 @@ impl Draft {
                     FILTERS,
                     n,
                 );
-                self.conv(gpu, encoder, &self.normalized, &layer.ffn_base, 0, n);
+                self.conv(gpu, encoder, &self.normalized, &layer.ffn_base, false, n);
                 gpu.project(
                     encoder,
                     &self.convolved,
@@ -331,22 +340,12 @@ impl Draft {
                         (&layer.ffn_up, &self.up, FF),
                     ],
                 );
-                gpu.run(
+                gpu.down(
                     encoder,
-                    "swiglu",
-                    &[&self.gate, &self.up],
-                    [n * FF, 0, 0, 0],
-                    (n * FF / 256, 1, 256),
-                );
-                gpu.mm(
-                    encoder,
-                    [&layer.ffn_down, &self.gate, &self.mixed],
-                    FF,
-                    D,
+                    [&layer.ffn_down, &self.gate, &self.up, &self.mixed],
                     n,
                 );
-                self.conv(gpu, encoder, &self.mixed, &layer.ffn_base, 1, n);
-                self.residual(gpu, encoder, n);
+                self.conv(gpu, encoder, &self.mixed, &layer.ffn_base, true, n);
             }
             rms(
                 gpu,
@@ -372,7 +371,7 @@ impl Draft {
             );
             encoder.end_encoding();
             Gpu::finish(command)?;
-            self.select(last as usize, n)
+            self.select(last as usize, n, tree && n == 8)
         })
     }
 
@@ -382,29 +381,24 @@ impl Draft {
         encoder: &ComputeCommandEncoderRef,
         source: &Buffer,
         base: &Buffer,
-        side: usize,
+        residual: bool,
         n: usize,
     ) {
+        let target = if residual {
+            &self.hidden
+        } else {
+            &self.convolved
+        };
         gpu.run(
             encoder,
             "draft_conv",
-            &[source, &self.coeffs, base, &self.convolved],
-            [side, 0, 0, 0],
+            &[source, &self.coeffs, base, target],
+            [residual as usize, 0, 0, 0],
             (n * D / 256, 1, 256),
         );
     }
 
-    fn residual(&self, gpu: &Gpu, encoder: &ComputeCommandEncoderRef, n: usize) {
-        gpu.run(
-            encoder,
-            "draft_add",
-            &[&self.convolved, &self.hidden],
-            [0; 4],
-            (n * D / 256, 1, 256),
-        );
-    }
-
-    fn select(&self, mut previous: usize, n: usize) -> Result<Vec<u32>> {
+    fn select(&self, mut previous: usize, n: usize, tree: bool) -> Result<(Vec<u32>, Plan)> {
         // Shared buffers can be read after the GPU command finishes.
         let logits =
             unsafe { std::slice::from_raw_parts(self.logits.contents().cast::<f32>(), n * VOC) };
@@ -421,6 +415,7 @@ impl Draft {
         };
 
         let mut result = Vec::with_capacity(n - 1);
+        let mut paths = Candidates::default();
         for row in 1..n {
             let candidates = top_k(&logits[row * VOC..][..VOC]);
             let gate = &gates[row * RANK..][..RANK];
@@ -428,7 +423,8 @@ impl Draft {
             let condition: [f32; RANK] =
                 std::array::from_fn(|i| decode_bf16(predecessor[i]) * gate[i]);
             let mut best = (0, f32::NEG_INFINITY);
-            for (candidate, unary) in candidates {
+            let mut scores = [(0, 0.0); TOP_K];
+            for ((candidate, unary), dest) in candidates.into_iter().zip(&mut scores) {
                 let successor = &next[candidate * RANK..][..RANK];
                 let transition: f32 = condition
                     .iter()
@@ -436,6 +432,7 @@ impl Draft {
                     .map(|(&c, &s)| c * decode_bf16(s))
                     .sum();
                 let score = unary + transition;
+                *dest = (candidate, score);
                 if score > best.1 {
                     best = (candidate, score);
                 }
@@ -444,10 +441,18 @@ impl Draft {
                 best.1.is_finite(),
                 "Draft selector produced no finite score"
             );
+            if tree {
+                paths.record(row, best, &scores);
+            }
             previous = best.0;
             result.push(previous as u32);
         }
-        Ok(result)
+        let plan = if tree {
+            paths.apply(&mut result)
+        } else {
+            Plan::default()
+        };
+        Ok((result, plan))
     }
 }
 

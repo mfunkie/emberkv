@@ -1,6 +1,7 @@
 #[path = "../../src/api.rs"]
 mod api;
 mod argmax;
+mod branches;
 mod cache;
 mod draft;
 mod gguf;
@@ -50,7 +51,11 @@ impl Engine {
         } else {
             None
         };
-        let model = gpu::Model::new(Path::new(WEIGHTS), context, width != 0)?;
+        let model = gpu::Model::new(
+            Path::new(WEIGHTS),
+            context,
+            (width != 0).then_some(Path::new(DRAFT_PATH)),
+        )?;
         if env::var("KV_METRICS").as_deref() == Ok("1") {
             eprintln!(
                 "Initial Metal allocations: {} bytes (PREPACK_Q4={})",
@@ -201,6 +206,11 @@ impl Engine {
         let mut seen = Vec::new();
         let mut hits_lookup = 0;
         let mut lookup_calls = 0;
+        // Start with one tile. Verify longer copies only after a full match.
+        let mut lookup_width = 7;
+        // One anchor plus seven proposals occupy a single verification tile.
+        let tree = self.width == 7 && env::var("DRAFT_TREE").as_deref() != Ok("0");
+        let (mut leaves, mut rescued) = (0, 0);
         while count < budget {
             count += 1;
             if let Some(piece) = stream.step(next).map_err(|e| anyhow!(e))? {
@@ -227,15 +237,19 @@ impl Engine {
             if reuse && budget > count + 1 {
                 seen.extend(self.history[seen.len()..].iter().map(|&t| t as i32));
                 let mut candidates = [0; 31];
-                let cap = 31.min(budget - count - 1);
+                let cap = lookup_width.min(budget - count - 1);
                 let len = index.propose(&seen, next as i32, &mut candidates[..cap]);
                 batch.extend(candidates[..len].iter().map(|&t| t as u32));
             }
             let from_lookup = batch.len() > 1;
+            let mut plan = branches::Plan::default();
             if let Some(draft) = &self.model.draft {
                 if width > 0 && !from_lookup {
                     let width = if adapt { adaptive.limit(width) } else { width };
-                    batch.extend(draft.propose(&self.model, pos, next, width)?);
+                    let (candidates, layout) =
+                        draft.propose(&self.model, pos, next, width, tree)?;
+                    batch.extend(candidates);
+                    plan = layout;
                 }
             }
             proposed += batch.len() - 1;
@@ -243,14 +257,27 @@ impl Engine {
                 .reuse_floor
                 .max((pos + batch.len()).saturating_sub(2048));
             self.model.reserve(pos + batch.len(), pos)?;
-            let verified = self.model.eval(&batch, pos, batch.len())?;
-            let hits = matching(&batch[1..], &verified);
+            let mut verified = self.model.forward(&batch, pos, batch.len(), None, plan)?;
+            leaves += plan.leaves();
+            let (hits, leaf) = plan.resolve(&batch, &verified);
+            if let Some(row) = leaf {
+                // Move the leaf and its next-token prediction into the linear path.
+                batch[hits] = batch[row];
+                verified[hits] = verified[row];
+                self.model.commit_leaf(pos + row, pos + hits)?;
+                rescued += 1;
+            }
             // Only the exact prefix commits. Subsequent writes replace rejected rows.
             self.history.extend_from_slice(&batch[..=hits]);
             accepted += hits;
             if from_lookup {
                 lookup_calls += 1;
                 hits_lookup += hits;
+                lookup_width = if hits == batch.len() - 1 {
+                    (lookup_width * 2 + 1).min(31)
+                } else {
+                    7
+                };
             } else if adapt {
                 adaptive.record(hits, batch.len() - 1);
             }
@@ -264,7 +291,7 @@ impl Engine {
             json!({"prompt_tokens":n,"completion_tokens":count,"total_tokens":n+count,
         "prompt_tokens_details":{"cached_tokens":cached},"timings":{
         "disk_tokens":disk,"disk_load_ms":read_ms,"disk_save_ms":write_ms,
-        "accepted":accepted,"drafted":proposed,"lookups":lookup_calls,"lookup_accepted":hits_lookup,
+        "alternate_proposals":leaves,"alternate_accepted":rescued,"accepted":accepted,"drafted":proposed,"lookups":lookup_calls,"lookup_accepted":hits_lookup,
         "ttft_ms":first.duration_since(start).as_secs_f64()*1000.,
         "prefill_tok_s":(n-cached) as f64/first.duration_since(begin).as_secs_f64(),
         "decode_tok_s":(count-1) as f64/dt}}),
@@ -328,7 +355,7 @@ fn main() -> Result<()> {
                 .split_whitespace()
                 .map(str::parse)
                 .collect::<Result<Vec<u32>, _>>()?;
-            let token = model.forward(&ids, 0, 1, Some(&trace))?[0];
+            let token = model.forward(&ids, 0, 1, Some(&trace), branches::Plan::default())?[0];
             let bytes = unsafe {
                 std::slice::from_raw_parts(trace.contents().cast::<u8>(), 3 * gpu::D * 4)
             };

@@ -1,4 +1,4 @@
-use crate::gguf::Gguf;
+use crate::{branches::Plan, gguf::Gguf};
 use anyhow::{anyhow, ensure, Context, Result};
 use metal::*;
 use std::{collections::HashMap, os::unix::fs::FileExt, path::Path};
@@ -10,6 +10,10 @@ pub const BATCH: usize = 128;
 const SHARED: MTLResourceOptions = MTLResourceOptions::StorageModeShared;
 pub fn prepare_weights() -> bool {
     std::env::var("PREPACK_Q4").as_deref() == Ok("1")
+}
+
+fn packed_rows(n: usize) -> usize {
+    n.next_multiple_of(if n <= 8 { 8 } else { 16 })
 }
 
 pub struct Gpu {
@@ -165,6 +169,23 @@ impl Gpu {
             return;
         }
 
+        self.run(
+            e,
+            "q4k_pack",
+            &[input, &self.packed],
+            [k, 0, n, 0],
+            (k / 128, packed_rows(n) / 8, 256),
+        );
+        self.project_packed(e, k, n, projections);
+    }
+
+    fn project_packed(
+        &self,
+        e: &ComputeCommandEncoderRef,
+        k: usize,
+        n: usize,
+        projections: &[(&Buffer, &Buffer, usize)],
+    ) {
         // Both tiles split K across eight SIMD groups. Pad only the last tile.
         let (names, tokens) = if n <= 8 {
             (["q4k_verify", "q4k_verify_prepared"], 8)
@@ -173,15 +194,18 @@ impl Gpu {
         };
         let name = names[self.prepared as usize];
         let groups = n.div_ceil(tokens);
-        self.run(
-            e,
-            "q4k_pack",
-            &[input, &self.packed],
-            [k, 0, n, 0],
-            (k / 128, groups * (tokens / 8), 256),
-        );
         for &(weight, output, m) in projections {
             assert!(m.is_multiple_of(16));
+            if self.prepared && n == 128 && m >= 4096 {
+                self.run(
+                    e,
+                    "q4k_shared_128",
+                    &[weight, &self.packed, output],
+                    [k, m, n, 0],
+                    (m / 16, 1, 256),
+                );
+                continue;
+            }
             self.run(
                 e,
                 name,
@@ -191,6 +215,41 @@ impl Gpu {
             );
         }
     }
+
+    fn residual_pack(&self, e: &ComputeCommandEncoderRef, buffers: [&Buffer; 4], n: usize) {
+        let [branch, post, hidden, next] = buffers;
+        self.run(
+            e,
+            "residual_pack",
+            &[branch, post, hidden, next, &self.packed],
+            [D, 0, n, 0],
+            (n, 1, 256),
+        );
+    }
+
+    pub fn down(&self, e: &ComputeCommandEncoderRef, buffers: [&Buffer; 4], n: usize) {
+        let [weight, gate, up, output] = buffers;
+        if n <= 2 && !self.prepared {
+            self.run(
+                e,
+                "swiglu",
+                &[gate, up],
+                [n * FF, 0, 0, 0],
+                (n * FF / 256, 1, 256),
+            );
+            self.mm(e, [weight, gate, output], FF, D, n);
+        } else {
+            self.run(
+                e,
+                "swiglu_pack",
+                &[gate, up, &self.packed],
+                [FF, 0, n, 0],
+                (FF / 128, packed_rows(n) / 8, 256),
+            );
+            self.project_packed(e, FF, n, &[(weight, output, D)]);
+        }
+    }
+
     pub fn finish(c: &CommandBufferRef) -> Result<()> {
         c.commit();
         c.wait_until_completed();
@@ -230,7 +289,7 @@ pub struct Model {
     features: Buffer,
 }
 impl Model {
-    pub fn new(path: &Path, cap: usize, enable_draft: bool) -> Result<Self> {
+    pub fn new(path: &Path, cap: usize, draft_path: Option<&Path>) -> Result<Self> {
         let gpu = Gpu::new()?;
         let g = Gguf::open(path)?;
         let meta = &g.meta;
@@ -303,11 +362,9 @@ impl Model {
             });
         }
         let work = |width| gpu.alloc(BATCH * 4 * width);
-        let draft = if enable_draft {
-            Some(crate::draft::Draft::new(&gpu, cap)?)
-        } else {
-            None
-        };
+        let draft = draft_path
+            .map(|p| crate::draft::Draft::new(&gpu, cap, p))
+            .transpose()?;
         Ok(Self {
             layers,
             cap,
@@ -362,16 +419,56 @@ impl Model {
         Ok(())
     }
     pub fn eval(&self, ids: &[u32], pos: usize, outputs: usize) -> Result<Vec<u32>> {
-        self.forward(ids, pos, outputs, None)
+        self.forward(ids, pos, outputs, None, Plan::default())
     }
+    // A branch occupies an unused physical row. Only an exact target match
+    // may move it into the linear history. The GPU already used its logical
+    // position for RoPE. Global, sliding and draft caches all move together.
+    pub fn commit_leaf(&mut self, from: usize, to: usize) -> Result<()> {
+        fn copy(buf: &Buffer, from: usize, to: usize, bytes: usize) -> Result<()> {
+            ensure!(
+                from.max(to) < buf.length() as usize / bytes && !buf.contents().is_null(),
+                "Invalid leaf slot"
+            );
+            // forward has completed. No GPU access until the next proposal.
+            unsafe {
+                let p = buf.contents().cast::<u8>();
+                std::ptr::copy(p.add(from * bytes), p.add(to * bytes), bytes);
+            }
+            Ok(())
+        }
+        for (i, layer) in self.layers.iter().enumerate() {
+            let (a, b) = if i % 4 == 3 {
+                (from, to)
+            } else {
+                (from % 4096, to % 4096)
+            };
+            copy(&layer.key, a, b, 512)?;
+            copy(&layer.val, a, b, 512)?;
+        }
+        if let Some(draft) = &self.draft {
+            for layer in &draft.layers {
+                copy(&layer.key, from % 4096, to % 4096, 2048)?;
+                copy(&layer.val, from % 4096, to % 4096, 2048)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn forward(
         &self,
         ids: &[u32],
         pos: usize,
         outputs: usize,
         trace: Option<&Buffer>,
+        plan: Plan,
     ) -> Result<Vec<u32>> {
         let n = ids.len();
+        let gaps = plan.gaps();
+        ensure!(
+            gaps == 0 || (n == 8 && outputs == n),
+            "Branches require a full verification tile"
+        );
         ensure!(
             (pos + n) * 512 <= self.layers[3].key.length() as usize,
             "Reserve global cache rows before evaluation"
@@ -398,6 +495,7 @@ impl Model {
                 (D / 256, n, 256),
             );
             norm(&self.z, &self.norm, &self.x, 0);
+            let packed = gpu.prepared || n > 2;
             for (i, l) in self.layers.iter().enumerate() {
                 if self.draft.is_some() {
                     if let Some(slot) = [2, 14, 26, 38, 50].iter().position(|&j| j == i) {
@@ -412,61 +510,93 @@ impl Model {
                 }
                 let local = i % 4 != 3;
                 let w = &l.w;
-                norm(&self.x, &w["attn_norm"], &self.z, 1);
-                gpu.project(
-                    e,
-                    &self.z,
-                    D,
-                    n,
-                    &[
-                        (&w["attn_q"], &self.q, 4096),
-                        (&w["attn_k"], &self.k, 256),
-                        (&w["attn_v"], &self.v, 256),
-                        (&w["attn_gate"], &self.gate, 4096),
-                    ],
-                );
-                for (a, b, h) in [(&self.q, "attn_q_norm", 32), (&self.k, "attn_k_norm", 2)] {
-                    gpu.run(
-                        e,
-                        "glimmer_qk_norm",
-                        &[a, &w[b]],
-                        [h, n, pos, local as usize],
-                        (h, n, 32),
-                    );
+
+                // No later layer can observe the last block's output on
+                // non-final prefill chunks. Future tokens still need its KV.
+                let kv_only = i + 1 == LAYERS && outputs == 0 && trace.is_none();
+                let projections = [
+                    (&w["attn_k"], &self.k, 256),
+                    (&w["attn_v"], &self.v, 256),
+                    (&w["attn_q"], &self.q, 4096),
+                    (&w["attn_gate"], &self.gate, 4096),
+                ];
+                let heads = if kv_only { 0 } else { 32 };
+                let projections = &projections[..if kv_only { 2 } else { 4 }];
+                if packed && i > 0 {
+                    gpu.project_packed(e, D, n, projections);
+                } else {
+                    norm(&self.x, &w["attn_norm"], &self.z, 1);
+                    gpu.project(e, &self.z, D, n, projections);
                 }
                 gpu.run(
                     e,
-                    "glimmer_write_kv",
-                    &[&self.k, &self.v, &l.key, &l.val],
-                    [n, pos, local as usize, 0],
-                    (n, 1, 256),
+                    "glimmer_qkv",
+                    &[
+                        &self.q,
+                        &self.k,
+                        &self.v,
+                        &w["attn_q_norm"],
+                        &w["attn_k_norm"],
+                        &l.key,
+                        &l.val,
+                    ],
+                    [heads, n, pos, local as usize | (gaps << 1)],
+                    (heads + 2, n, 32),
                 );
+                if kv_only {
+                    break;
+                }
                 gpu.run(
                     e,
                     "glimmer_attention_pair",
-                    &[&self.q, &l.key, &l.val, &self.gate, &self.att],
-                    [n, pos, if local { 2048 } else { 0 }, 1],
+                    &[
+                        &self.q,
+                        &l.key,
+                        &l.val,
+                        &self.gate,
+                        if packed { &gpu.packed } else { &self.att },
+                    ],
+                    [
+                        n,
+                        pos,
+                        if local { 2048 } else { 0 },
+                        1 | (gaps << 1) | ((packed as usize) << 31),
+                    ],
                     (16, n, 256),
                 );
-                gpu.mm(e, [&w["attn_output"], &self.att, &self.z], 4096, D, n);
-                norm(&self.z, &w["post_attention_norm"], &self.x, 2);
-                norm(&self.x, &w["ffn_norm"], &self.z, 1);
-                gpu.project(
-                    e,
-                    &self.z,
-                    D,
-                    n,
-                    &[(&w["ffn_gate"], &self.ff, FF), (&w["ffn_up"], &self.up, FF)],
-                );
-                gpu.run(
-                    e,
-                    "swiglu",
-                    &[&self.ff, &self.up],
-                    [n * FF, 0, 0, 0],
-                    (n * FF / 256, 1, 256),
-                );
-                gpu.mm(e, [&w["ffn_down"], &self.ff, &self.z], FF, D, n);
-                norm(&self.z, &w["post_ffw_norm"], &self.x, 2);
+                if packed {
+                    gpu.project_packed(e, 4096, n, &[(&w["attn_output"], &self.z, D)]);
+                } else {
+                    gpu.mm(e, [&w["attn_output"], &self.att, &self.z], 4096, D, n);
+                }
+                let expand = [(&w["ffn_gate"], &self.ff, FF), (&w["ffn_up"], &self.up, FF)];
+                if packed {
+                    gpu.residual_pack(
+                        e,
+                        [&self.z, &w["post_attention_norm"], &self.x, &w["ffn_norm"]],
+                        n,
+                    );
+                    gpu.project_packed(e, D, n, &expand);
+                } else {
+                    norm(&self.z, &w["post_attention_norm"], &self.x, 2);
+                    norm(&self.x, &w["ffn_norm"], &self.z, 1);
+                    gpu.project(e, &self.z, D, n, &expand);
+                }
+                gpu.down(e, [&w["ffn_down"], &self.ff, &self.up, &self.z], n);
+                if packed && i + 1 < LAYERS {
+                    gpu.residual_pack(
+                        e,
+                        [
+                            &self.z,
+                            &w["post_ffw_norm"],
+                            &self.x,
+                            &self.layers[i + 1].w["attn_norm"],
+                        ],
+                        n,
+                    );
+                } else {
+                    norm(&self.z, &w["post_ffw_norm"], &self.x, 2);
+                }
                 if let Some(t) = trace {
                     if let Some(idx) = [0, 3, 51].iter().position(|&j| i == j) {
                         gpu.run(
@@ -480,7 +610,7 @@ impl Model {
                 }
             }
             if let Some(draft) = &self.draft {
-                draft.inject(gpu, e, &self.features, pos, n);
+                draft.inject(gpu, e, &self.features, pos, n, gaps);
             }
             if outputs > 0 {
                 gpu.run(
@@ -538,7 +668,7 @@ mod tests {
         // K exceeds one pass over the eight partitions and the final
         // conversion group is partial.
         const K: usize = 11 * 256;
-        const M: usize = 1056;
+        const M: usize = 4128;
         let mut gpu = Gpu::new()?;
         let blocks = M * (K / 256);
         let weights = gpu.alloc(blocks * 144);
@@ -588,3 +718,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "fused_tests.rs"]
+mod fused_tests;

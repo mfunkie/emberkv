@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 enum { head_dim = 128, q_heads = 32, kv_heads = 2, batches = 32 };
 enum { q_width = q_heads * head_dim, kv_width = kv_heads * head_dim, max_tokens = 8192 + batches };
@@ -117,6 +118,240 @@ static float reference_attention_error(
     return max_error;
 }
 
+static void encode_qk_norm(
+    id<MTLComputeCommandEncoder> compute, id<MTLComputePipelineState> state,
+    id<MTLBuffer> input, id<MTLBuffer> norm,
+    unsigned heads, unsigned n, unsigned position, BOOL rope
+) {
+    uint32_t params[4] = {heads, n, position, rope};
+    [compute setComputePipelineState:state];
+    [compute setBuffer:input offset:0 atIndex:0];
+    [compute setBuffer:norm offset:0 atIndex:1];
+    [compute setBytes:params length:sizeof(params) atIndex:2];
+    [compute dispatchThreadgroups:MTLSizeMake(heads, n, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+
+static void encode_kv_write(
+    id<MTLComputeCommandEncoder> compute, id<MTLComputePipelineState> state,
+    id<MTLBuffer> k, id<MTLBuffer> v, id<MTLBuffer> kc, id<MTLBuffer> vc,
+    unsigned n, unsigned position, BOOL local
+) {
+    uint32_t params[4] = {n, position, local, 0};
+    [compute setComputePipelineState:state];
+    [compute setBuffer:k offset:0 atIndex:0];
+    [compute setBuffer:v offset:0 atIndex:1];
+    [compute setBuffer:kc offset:0 atIndex:2];
+    [compute setBuffer:vc offset:0 atIndex:3];
+    [compute setBytes:params length:sizeof(params) atIndex:4];
+    [compute dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(kv_width, 1, 1)];
+}
+
+static BOOL check_qkv(
+    id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> library,
+    unsigned n, unsigned position, BOOL local, BOOL key_only
+) {
+    id<MTLBuffer> q = new_buffer(device, n * q_width * sizeof(float));
+    id<MTLBuffer> reference_q = new_buffer(device, q.length);
+    id<MTLBuffer> k = new_buffer(device, n * kv_width * sizeof(float));
+    id<MTLBuffer> reference_k = new_buffer(device, k.length);
+    id<MTLBuffer> v = new_buffer(device, k.length);
+    id<MTLBuffer> q_norm = new_buffer(device, head_dim * sizeof(float));
+    id<MTLBuffer> k_norm = new_buffer(device, q_norm.length);
+    const unsigned cache_rows = local ? ring_tokens : position + n + 1;
+    const unsigned cache_count = cache_rows * kv_width;
+    id<MTLBuffer> kc = new_buffer(device, cache_count * sizeof(_Float16));
+    id<MTLBuffer> vc = new_buffer(device, kc.length);
+    id<MTLBuffer> reference_kc = new_buffer(device, kc.length);
+    id<MTLBuffer> reference_vc = new_buffer(device, vc.length);
+
+    for (unsigned i = 0; i < head_dim; ++i) {
+        ((float *)q_norm.contents)[i] = 1.0f + sample(i, 1) / 2.0f;
+        ((float *)k_norm.contents)[i] = 1.0f + sample(i, 9) / 2.0f;
+    }
+    for (unsigned i = 0; i < n * q_width; ++i) {
+        ((float *)q.contents)[i] = ((float *)reference_q.contents)[i] = sample(i, 2);
+    }
+    for (unsigned i = 0; i < n * kv_width; ++i) {
+        ((float *)k.contents)[i] = ((float *)reference_k.contents)[i] = sample(i, 4);
+        ((float *)v.contents)[i] = sample(i, 5);
+    }
+    for (unsigned i = 0; i < cache_count; ++i) {
+        ((_Float16 *)kc.contents)[i] = ((_Float16 *)reference_kc.contents)[i] = (_Float16)3;
+        ((_Float16 *)vc.contents)[i] = ((_Float16 *)reference_vc.contents)[i] = (_Float16)-3;
+    }
+
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> compute = [command computeCommandEncoder];
+    id<MTLComputePipelineState> norm = pipeline(device, library, @"glimmer_qk_norm");
+    const unsigned query_heads = key_only ? 0 : q_heads;
+    if (query_heads > 0) {
+        encode_qk_norm(compute, norm, reference_q, q_norm, query_heads, n, position, local);
+    }
+    encode_qk_norm(compute, norm, reference_k, k_norm, kv_heads, n, position, local);
+    encode_kv_write(compute, pipeline(device, library, @"glimmer_write_kv"),
+                    reference_k, v, reference_kc, reference_vc, n, position, local);
+
+    [compute setComputePipelineState:pipeline(device, library, @"glimmer_qkv")];
+    NSArray<id<MTLBuffer>> *buffers = @[q, k, v, q_norm, k_norm, kc, vc];
+    for (unsigned i = 0; i < buffers.count; ++i) {
+        [compute setBuffer:buffers[i] offset:0 atIndex:i];
+    }
+    uint32_t params[4] = {query_heads, n, position, local};
+    [compute setBytes:params length:sizeof(params) atIndex:7];
+    [compute dispatchThreadgroups:MTLSizeMake(query_heads + kv_heads, n, 1)
+             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [compute endEncoding];
+    [command commit];
+    [command waitUntilCompleted];
+    if (command.status != MTLCommandBufferStatusCompleted) {
+        fprintf(stderr, "QKV GPU command failed: %s\n", command.error.localizedDescription.UTF8String);
+        return NO;
+    }
+
+    float q_error = 0, k_error = 0;
+    for (unsigned i = 0; i < n * q_width; ++i) {
+        const float actual = ((float *)q.contents)[i];
+        const float expected = ((float *)reference_q.contents)[i];
+        q_error = fmaxf(q_error, isfinite(actual) ? fabsf(actual - expected) : INFINITY);
+    }
+    for (unsigned i = 0; i < cache_count; ++i) {
+        const float actual = ((_Float16 *)kc.contents)[i];
+        const float expected = ((_Float16 *)reference_kc.contents)[i];
+        k_error = fmaxf(k_error, isfinite(actual) ? fabsf(actual - expected) : INFINITY);
+    }
+    const BOOL values_match = memcmp(vc.contents, reference_vc.contents, vc.length) == 0;
+    printf("glimmer_qkv n=%u position=%u local=%d key_only=%d max_abs_error query=%g key=%g values_match=%d\n",
+           n, position, local, key_only, q_error, k_error, values_match);
+    return q_error <= (key_only ? 0.0f : 1e-5f) && k_error <= 0.002f && values_match;
+}
+
+static BOOL check_tree(
+    id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> library,
+    unsigned position, unsigned window, BOOL use_gate
+) {
+    enum { tree_rows = 8, spine_rows = 5 };
+    const unsigned depths[tree_rows] = {0, 1, 2, 3, 4, 4, 3, 1};
+    const BOOL local = window != 0;
+    const unsigned cache_rows = local ? ring_tokens : position + tree_rows;
+    id<MTLComputePipelineState> qkv = pipeline(device, library, @"glimmer_qkv");
+    id<MTLComputePipelineState> attention = pipeline(device, library, @"glimmer_attention_pair");
+    id<MTLBuffer> q = new_buffer(device, tree_rows * q_width * sizeof(float));
+    id<MTLBuffer> k = new_buffer(device, tree_rows * kv_width * sizeof(float));
+    id<MTLBuffer> v = new_buffer(device, k.length);
+    id<MTLBuffer> gate = new_buffer(device, q.length);
+    id<MTLBuffer> norm = new_buffer(device, head_dim * sizeof(float));
+    id<MTLBuffer> result = new_buffer(device, q.length);
+    id<MTLBuffer> kc = new_buffer(device, cache_rows * kv_width * sizeof(_Float16));
+    id<MTLBuffer> vc = new_buffer(device, kc.length);
+    id<MTLBuffer> tree_q = new_buffer(device, q.length);
+    id<MTLBuffer> tree_result = new_buffer(device, result.length);
+    id<MTLBuffer> tree_kc = new_buffer(device, kc.length);
+    id<MTLBuffer> tree_vc = new_buffer(device, vc.length);
+    uint32_t tree_gaps = 0;
+    for (unsigned row = spine_rows; row < tree_rows; ++row) {
+        tree_gaps |= (row - depths[row]) << (1 + 3 * row);
+    }
+    for (unsigned d = 0; d < head_dim; ++d) {
+        ((float *)norm.contents)[d] = 1.0f + sample(d, 1) / 2.0f;
+    }
+
+    BOOL pass = YES;
+    // The tree pass has all leaves. Each later pass uses an ordinary chain:
+    // first the spine, then the prefix and one alternate leaf.
+    for (unsigned variant = 0; variant < 2 + tree_rows - spine_rows; ++variant) {
+        const BOOL is_tree = variant == 0;
+        const BOOL is_spine = variant == 1;
+        const unsigned leaf = variant < 2 ? 0 : spine_rows + variant - 2;
+        const unsigned n = is_tree ? tree_rows : is_spine ? spine_rows : depths[leaf] + 1;
+        const uint32_t gaps = is_tree ? tree_gaps : 0;
+        id<MTLBuffer> queries = is_tree ? tree_q : q;
+        id<MTLBuffer> keys = is_tree ? tree_kc : kc;
+        id<MTLBuffer> values = is_tree ? tree_vc : vc;
+        id<MTLBuffer> output = is_tree ? tree_result : result;
+
+        for (unsigned row = 0; row < n; ++row) {
+            const unsigned source = variant >= 2 && row == n - 1 ? leaf : row;
+            for (unsigned d = 0; d < q_width; ++d) {
+                ((float *)queries.contents)[row * q_width + d] = sample(source * q_width + d, 2);
+                ((float *)gate.contents)[row * q_width + d] = sample(source * q_width + d, 3);
+            }
+            for (unsigned d = 0; d < kv_width; ++d) {
+                ((float *)k.contents)[row * kv_width + d] = sample(source * kv_width + d, 4);
+                ((float *)v.contents)[row * kv_width + d] = sample(source * kv_width + d, 5);
+            }
+        }
+        memset(output.contents, 0xff, output.length);
+        memset(keys.contents, 0xff, keys.length);
+        memset(values.contents, 0xff, values.length);
+        for (unsigned token = 0; token < position; ++token) {
+            const unsigned slot = local ? token % ring_tokens : token;
+            for (unsigned d = 0; d < kv_width; ++d) {
+                ((_Float16 *)keys.contents)[slot * kv_width + d] = (_Float16)sample(token * kv_width + d, 6);
+                ((_Float16 *)values.contents)[slot * kv_width + d] = (_Float16)sample(token * kv_width + d, 7);
+            }
+        }
+
+        id<MTLCommandBuffer> command = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> compute = [command computeCommandEncoder];
+        [compute setComputePipelineState:qkv];
+        NSArray<id<MTLBuffer>> *qkv_buffers = @[queries, k, v, norm, norm, keys, values];
+        for (unsigned i = 0; i < qkv_buffers.count; ++i) {
+            [compute setBuffer:qkv_buffers[i] offset:0 atIndex:i];
+        }
+        uint32_t qkv_params[4] = {q_heads, n, position, gaps | local};
+        [compute setBytes:qkv_params length:sizeof(qkv_params) atIndex:7];
+        [compute dispatchThreadgroups:MTLSizeMake(q_heads + kv_heads, n, 1)
+                 threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [compute setComputePipelineState:attention];
+        NSArray<id<MTLBuffer>> *attention_buffers = @[queries, keys, values, gate, output];
+        for (unsigned i = 0; i < attention_buffers.count; ++i) {
+            [compute setBuffer:attention_buffers[i] offset:0 atIndex:i];
+        }
+        uint32_t attention_params[4] = {n, position, window, gaps | use_gate};
+        [compute setBytes:attention_params length:sizeof(attention_params) atIndex:5];
+        [compute dispatchThreadgroups:MTLSizeMake(q_heads / 2, n, 1)
+                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [compute endEncoding];
+        [command commit];
+        [command waitUntilCompleted];
+        if (command.status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr, "Tree GPU command failed: %s\n", command.error.localizedDescription.UTF8String);
+            return NO;
+        }
+        if (is_tree) {
+            continue;
+        }
+
+        for (unsigned row = is_spine ? 0 : n - 1; row < n; ++row) {
+            const unsigned tree_row = is_spine ? row : leaf;
+            const unsigned tree_slot = (position + tree_row) % cache_rows;
+            const unsigned chain_slot = (position + row) % cache_rows;
+            float q_error = 0, k_error = 0, attention_error = 0;
+            for (unsigned d = 0; d < q_width; ++d) {
+                const unsigned actual = tree_row * q_width + d;
+                const unsigned expected = row * q_width + d;
+                const float q_diff = ((float *)tree_q.contents)[actual] - ((float *)q.contents)[expected];
+                const float diff = ((float *)tree_result.contents)[actual] - ((float *)result.contents)[expected];
+                q_error = fmaxf(q_error, isfinite(q_diff) ? fabsf(q_diff) : INFINITY);
+                attention_error = fmaxf(attention_error, isfinite(diff) ? fabsf(diff) : INFINITY);
+            }
+            for (unsigned d = 0; d < kv_width; ++d) {
+                const float diff = ((_Float16 *)tree_kc.contents)[tree_slot * kv_width + d]
+                                 - ((_Float16 *)kc.contents)[chain_slot * kv_width + d];
+                k_error = fmaxf(k_error, isfinite(diff) ? fabsf(diff) : INFINITY);
+            }
+            const BOOL values_match = memcmp(
+                (_Float16 *)tree_vc.contents + tree_slot * kv_width,
+                (_Float16 *)vc.contents + chain_slot * kv_width, kv_width * sizeof(_Float16)
+            ) == 0;
+            printf("tree position=%u window=%u gate=%d row=%u depth=%u max_abs_error query=%g key=%g attention=%g values_match=%d\n",
+                   position, window, use_gate, tree_row, row, q_error, k_error, attention_error, values_match);
+            pass &= q_error <= 1e-5f && k_error <= 0.002f && attention_error < 0.001f && values_match;
+        }
+    }
+    return pass;
+}
+
 static BOOL check(
     id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> library,
     unsigned position, unsigned window, BOOL use_gate, BOOL rope, const struct attention_path *path
@@ -164,25 +399,11 @@ static BOOL check(
 
     id<MTLCommandBuffer> command = [queue commandBuffer];
     id<MTLComputeCommandEncoder> compute = [command computeCommandEncoder];
-    [compute setComputePipelineState:pipeline(device, library, @"glimmer_qk_norm")];
-    uint32_t q_params[4] = {q_heads, batches, position, rope};
-    [compute setBuffer:q offset:0 atIndex:0];
-    [compute setBuffer:norm offset:0 atIndex:1];
-    [compute setBytes:q_params length:sizeof(q_params) atIndex:2];
-    [compute dispatchThreadgroups:MTLSizeMake(q_heads, batches, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-    uint32_t k_params[4] = {kv_heads, batches, position, rope};
-    [compute setBuffer:k offset:0 atIndex:0];
-    [compute setBytes:k_params length:sizeof(k_params) atIndex:2];
-    [compute dispatchThreadgroups:MTLSizeMake(kv_heads, batches, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-
-    [compute setComputePipelineState:pipeline(device, library, @"glimmer_write_kv")];
-    [compute setBuffer:k offset:0 atIndex:0];
-    [compute setBuffer:v offset:0 atIndex:1];
-    [compute setBuffer:kc offset:0 atIndex:2];
-    [compute setBuffer:vc offset:0 atIndex:3];
-    uint32_t kv_params[4] = {batches, position, window != 0, 0};
-    [compute setBytes:kv_params length:sizeof(kv_params) atIndex:4];
-    [compute dispatchThreads:MTLSizeMake(batches * kv_width, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    id<MTLComputePipelineState> norm_state = pipeline(device, library, @"glimmer_qk_norm");
+    encode_qk_norm(compute, norm_state, q, norm, q_heads, batches, position, rope);
+    encode_qk_norm(compute, norm_state, k, norm, kv_heads, batches, position, rope);
+    encode_kv_write(compute, pipeline(device, library, @"glimmer_write_kv"), k, v, kc, vc,
+                    batches, position, window != 0);
 
     [compute setComputePipelineState:pipeline(device, library, @(path->symbol))];
     [compute setBuffer:q offset:0 atIndex:0];
@@ -335,9 +556,19 @@ int main(int argc, char **argv) {
             bench(device, queue, library, 8, 8192, 2048, first_path, last_path);
             return 0;
         }
-        BOOL pass = YES;
+        BOOL pass = check_qkv(device, queue, library, 1, 0, NO, NO);
+        pass &= check_qkv(device, queue, library, 7, ring_tokens + 5, NO, NO);
+        pass &= check_qkv(device, queue, library, 8, 193, YES, NO);
+        pass &= check_qkv(device, queue, library, batches, ring_tokens - 2, YES, NO);
+        pass &= check_qkv(device, queue, library, batches, ring_tokens + 5, NO, YES);
+        pass &= check_qkv(device, queue, library, 7, ring_tokens - 2, YES, YES);
         for (unsigned p = first_path; p < last_path; ++p) {
             const struct attention_path *path = &paths[p];
+            if (strcmp(path->name, "pair") == 0) {
+                pass &= check_tree(device, queue, library, 14, 0, NO);
+                pass &= check_tree(device, queue, library, 81, 17, YES);
+                pass &= check_tree(device, queue, library, ring_tokens - 2, 17, YES);
+            }
             pass &= check(device, queue, library, 0, 0, NO, NO, path);
             pass &= check(device, queue, library, 193, 0, YES, YES, path);
             pass &= check(device, queue, library, 81, 7, NO, YES, path);

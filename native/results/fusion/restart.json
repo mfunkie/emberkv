@@ -1,0 +1,52 @@
+[
+  {
+    "question": "What is the project key? Reply with the key only.",
+    "answer": "CEDAR",
+    "cache_bytes": 180950868,
+    "completion_tokens": 40,
+    "prompt_tokens": 4330,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    },
+    "timings": {
+      "accepted": 29,
+      "alternate_accepted": 0,
+      "alternate_proposals": 9,
+      "decode_tok_s": 32.45322116976408,
+      "disk_load_ms": 0.19504200000000002,
+      "disk_save_ms": 108.600708,
+      "disk_tokens": 0,
+      "drafted": 70,
+      "lookup_accepted": 0,
+      "lookups": 0,
+      "prefill_tok_s": 124.72295843726614,
+      "ttft_ms": 34726.475584
+    },
+    "total_tokens": 4370
+  },
+  {
+    "question": "Copy the Project key field. Return only the value.",
+    "answer": "CEDAR",
+    "cache_bytes": 180950868,
+    "completion_tokens": 36,
+    "prompt_tokens": 4329,
+    "prompt_tokens_details": {
+      "cached_tokens": 4297
+    },
+    "timings": {
+      "accepted": 29,
+      "alternate_accepted": 1,
+      "alternate_proposals": 3,
+      "decode_tok_s": 48.82241785823834,
+      "disk_load_ms": 349.628,
+      "disk_save_ms": 0.0,
+      "disk_tokens": 4297,
+      "drafted": 49,
+      "lookup_accepted": 0,
+      "lookups": 1,
+      "prefill_tok_s": 59.23995142323984,
+      "ttft_ms": 893.531375
+    },
+    "total_tokens": 4365
+  }
+]

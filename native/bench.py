@@ -20,7 +20,26 @@ os.chdir(root)
 (root / "target").mkdir(exist_ok=True)
 
 
-def suite(name):
+def extra_jobs():
+    yield (
+        "code",
+        "Write a Rust function that merges sorted lists of time intervals. "
+        "Explain the complexity and include two unit tests.",
+        192,
+    )
+    inventory = "\n".join(
+        f"Box {i:03d}: {13 * i % 89} bolts, {17 * i % 67} nuts, rack {i % 12}."
+        for i in range(96)
+    )
+    yield (
+        "inventory",
+        "Warehouse stock report\n" + inventory
+        + "\nQuote the three lines for boxes 007, 053 and 091. Then summarize their contents.",
+        192,
+    )
+
+
+def suite(name, extended=False):
     for port in [8765, 8766]:
         with socket.socket() as s:
             if s.connect_ex(("127.0.0.1", port)) == 0:
@@ -31,6 +50,8 @@ def suite(name):
         "native": "./run-native-kv",
         "prepared": "./run-native-kv",
         "before": "./target/native-before",
+        "prepared-before": "./target/native-prepared-before",
+        "prepared-linear": "./run-native-kv",
         "direct": "./run-native",
         "plain": "./run",
     }[name]
@@ -44,6 +65,7 @@ def suite(name):
         env = dict(os.environ, KV_DIR=str(Path(kv).resolve()))
         for key in (
             "DRAFT",
+            "DRAFT_TREE",
             "PREPACK_Q4",
             "CONTEXT",
             "KV",
@@ -56,9 +78,11 @@ def suite(name):
             "GGML_METAL_Q4_K_PACKED_MMA",
         ):
             env.pop(key, None)
-        if name == "prepared":
+        if name in ("prepared", "prepared-before", "prepared-linear"):
             env["PREPACK_Q4"] = "1"
-        if name == "before":
+        if name == "prepared-linear":
+            env["DRAFT_TREE"] = "0"
+        if name in ("before", "prepared-before"):
             # Run a saved native release with the same profile as run-native-kv.
             env.update(PERSIST_KV="1", DRAFT="7", LOOKUP="1", CONTEXT="1048560")
         start = time.perf_counter()
@@ -76,7 +100,10 @@ def suite(name):
                 raise TimeoutError
             print(name, "startup", round(time.perf_counter() - start, 3), flush=True)
             results = []
-            for label, prompt, limit in list(jobs())[:4] + [
+            cases = [
+                (label, prompt, min(limit, 128))
+                for label, prompt, limit in list(jobs())[:4]
+            ] + [
                 (
                     "recall",
                     "The river code is WILLOW.\n"
@@ -84,11 +111,14 @@ def suite(name):
                     + "What is the river code? Reply with the code only.",
                     128,
                 )
-            ]:
+            ]
+            if extended:
+                cases.extend(extra_jobs())
+            for label, prompt, limit in cases:
                 body = {
                     "model": model,
                     "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": min(128, limit),
+                    "max_tokens": limit,
                     "temperature": 0,
                     "reasoning_effort": "low",
                 }
@@ -124,7 +154,7 @@ def suite(name):
                     json.dumps(results, indent=2) + "\n"
                 )
             assert results[0]["answer"].strip() == "37"
-            assert results[-1]["answer"].strip() == "WILLOW"
+            assert results[4]["answer"].strip() == "WILLOW"
             assert all(
                 r["prompt"] == 626 and r["generated"] == 128 for r in results[1:4]
             )
@@ -145,5 +175,13 @@ def suite(name):
 
 
 if __name__ == "__main__":
-    for name in sys.argv[1:]:
-        suite(name)
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--extended", action="store_true", help="append code and inventory requests"
+    )
+    parser.add_argument("profiles", nargs="+")
+    args = parser.parse_args()
+    for name in args.profiles:
+        suite(name, args.extended)

@@ -16,22 +16,12 @@ constant constexpr float rope_base = 500000.0f;
 constant constexpr float attention_scale = 0.08838834764831845f; // 1/sqrt(128)
 }
 
-// Grid: (head count, token count). Group: 32 threads, one SIMD group.
-// Parameters: head count, token count, starting position, RoPE enabled.
-kernel void glimmer_qk_norm(
-    device float4 *heads [[buffer(0)]],
-    device const float4 *weight [[buffer(1)]],
-    constant uint4 &params [[buffer(2)]],
-    uint2 group [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]
-) {
-    const uint index = (group.y * params.x + group.x) * glimmer_attn::lanes + lane;
-    float4 values = heads[index];
+inline float4 glimmer_normalize(float4 values, device const float4 *weight,
+                                  uint position, bool rope, uint lane) {
     const float sum = simd_sum(dot(values, values));
     values *= rsqrt(sum / float(glimmer_attn::head_dim) + glimmer_attn::norm_epsilon);
     values *= weight[lane];
-    if (params.w != 0) {
-        const uint position = params.z + group.y;
+    if (rope) {
         const float first_angle = float(position) * pow(glimmer_attn::rope_base, -float(lane * 4) / 128.0f);
         const float second_angle = float(position) * pow(glimmer_attn::rope_base, -float(lane * 4 + 2) / 128.0f);
         float first_cos, second_cos;
@@ -44,7 +34,49 @@ kernel void glimmer_qk_norm(
             values.z * second_sin + values.w * second_cos
         );
     }
-    heads[index] = values;
+    return values;
+}
+
+// One SIMD group handles a head. Write normalized keys straight to the cache.
+// The last layer needs only K and V when no logits are requested.
+kernel void glimmer_qkv(
+    device float4 *query [[buffer(0)]],
+    device const float4 *key [[buffer(1)]],
+    device const float4 *value [[buffer(2)]],
+    device const float4 *qw [[buffer(3)]],
+    device const float4 *kw [[buffer(4)]],
+    device half4 *kc [[buffer(5)]],
+    device half4 *vc [[buffer(6)]],
+    constant uint4 &p [[buffer(7)]],
+    uint2 g [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint pos = p.z + g.y;
+    // Bit 0 enables RoPE and the ring. Bits 1..24 encode eight row gaps.
+    const uint logical = pos - ((p.w >> (1 + 3 * (g.y & 7))) & 7);
+    if (g.x < p.x) {
+        const uint i = (g.y * p.x + g.x) * 32 + lane;
+        query[i] = glimmer_normalize(query[i], qw, logical, (p.w & 1) != 0, lane);
+    } else {
+        const uint offset = (g.x - p.x) * 32 + lane;
+        const uint i = g.y * 64 + offset;
+        const uint dst = ((p.w & 1) ? pos % 4096 : pos) * 64 + offset;
+        kc[dst] = half4(glimmer_normalize(key[i], kw, logical, (p.w & 1) != 0, lane));
+        vc[dst] = half4(value[i]);
+    }
+}
+
+// Grid: (head count, token count). Group: 32 threads, one SIMD group.
+// Parameters: head count, token count, starting position, RoPE enabled.
+kernel void glimmer_qk_norm(
+    device float4 *heads [[buffer(0)]],
+    device const float4 *weight [[buffer(1)]],
+    constant uint4 &params [[buffer(2)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint index = (group.y * params.x + group.x) * glimmer_attn::lanes + lane;
+    heads[index] = glimmer_normalize(heads[index], weight, params.z + group.y, params.w != 0, lane);
 }
 
 // Grid: one thread per KV scalar. Parameters: token count, starting position.
@@ -153,7 +185,10 @@ kernel void glimmer_attention_pair(
     constexpr float attention_scale = 0.08838834764831845f; // 1/sqrt(128)
     const uint partition = simd * dimensions + lane / width;
     const uint column = lane % width;
-    const uint end = params.y + group.y + 1;
+    // Bit 0 enables the gate, bits 1..24 hold row gaps, bit 31 selects
+    // packed output. A leaf attends to its ancestors and itself only.
+    const uint gap = (params.w >> (1 + 3 * (group.y & 7))) & 7;
+    const uint end = params.y + group.y + 1 - gap;
     const uint start = params.z > 0 && end > params.z ? end - params.z : 0;
     const uint first_head = group.x * heads;
     const uint kv_head = first_head / 16;
@@ -181,7 +216,8 @@ kernel void glimmer_attention_pair(
             const uint key = start + partition + step * parts;
             const bool valid = phase == 0 || key < end;
             const uint safe_key = phase == 0 ? key : min(key, end - 1);
-            const uint slot = params.z ? safe_key % 4096 : safe_key;
+            const uint physical = safe_key + (safe_key + 1 == end ? gap : 0);
+            const uint slot = params.z ? physical % 4096 : physical;
             const uint index = (slot * 2 + kv_head) * 32 + column;
             float4 k[dimensions], v[dimensions];
             #pragma unroll
@@ -247,10 +283,19 @@ kernel void glimmer_attention_pair(
         }
         const uint index = query_base + h * 32 + lane;
         output /= total;
-        if (params.w != 0) {
+        if ((params.w & 1) != 0) {
             output /= 1.0f + exp(-gate[index]);
         }
-        result[index] = output;
+        if ((params.w >> 31) != 0) {
+            // Adjacent lanes hold four consecutive values each. The next
+            // projection consumes columns 0,1,4,5 and 2,3,6,7 as half4s.
+            const float4 other = simd_shuffle_xor(output, 1);
+            const half4 packed = half4((lane & 1) ? float4(other.zw, output.zw) : float4(output.xy, other.xy));
+            const uint dst = (group.y / 8) * 8192 + ((first_head + h) * 32 + lane) * 8 + group.y % 8;
+            reinterpret_cast<device half4 *>(result)[dst] = packed;
+        } else {
+            result[index] = output;
+        }
     }
 }
 

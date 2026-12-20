@@ -198,3 +198,105 @@ Q4K_PROJECT(q4k_short_prepared, 2, 2, 8, true)
 
 // Keep the former 32-row tile as a baseline for native/quant-test.
 Q4K_PROJECT(q4k_prefill, 4, 2, 1, false)
+
+// Share a 16 x 256 weight tile between eight SIMD groups on full prefill batches.
+kernel void q4k_shared_128(device const uchar *weights [[buffer(0)]],
+                      device const half4 *input [[buffer(1)]],
+                      device float *out [[buffer(2)]],
+                      constant uint4 &p [[buffer(3)]],
+                      uint2 group [[threadgroup_position_in_grid]],
+                      uint lane [[thread_index_in_simdgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint m = (lane / 16) * 4 + ((lane / 2) & 3);
+    const uint t = ((lane / 8) & 1) * 4 + (lane & 1) * 2;
+    const uint row_tile = group.x * 2;
+    const uint token_tile = group.y * 16 + sg * 2;
+    const uint blocks = p.x / 256;
+
+    // [32-column group][8-column fragment][8-row fragment][matrix lane]
+    threadgroup half2 tile[8][4][2][32];
+    // Keep the short kernel's eight partitions and FP32 addition order
+    // even though each SIMD group now handles all of K for its token slice.
+    float2 partial[2][2] = {};
+    #pragma clang loop unroll(disable)
+    for (uint part = 0; part < 8; ++part) {
+        simdgroup_float8x8 sums[2][2];
+        #pragma unroll
+        for (uint r = 0; r < 2; ++r) {
+            #pragma unroll
+            for (uint j = 0; j < 2; ++j)
+                sums[r][j] = make_filled_simdgroup_matrix<float, 8, 8>(0);
+        }
+
+        for (uint block = part; block < blocks; block += 8) {
+            // Each SIMD group loads one 32-column slice for both row fragments.
+            const uint pair = sg / 2;
+            const uint h = sg % 2;
+            #pragma unroll
+            for (uint r = 0; r < 2; ++r) {
+                device const uchar *w = weights + ((row_tile + r) * blocks + block) * 1280;
+                device const uint *meta = reinterpret_cast<device const uint *>(w);
+                const half2 scale = as_type<half2>(meta[(sg / 4 * 8 + m) * 4 + sg % 4]);
+                const uint2 codes = *reinterpret_cast<device const uint2 *>(
+                    w + 256 + pair * 256 + m * 32 + t * 4);
+                #pragma unroll
+                for (uint z = 0; z < 4; ++z) {
+                    const ushort2 bits = (as_type<ushort2>(codes[z / 2]) >> (8 * (z % 2) + 4 * h)) & 15;
+                    const half2 q = as_type<half2>(bits | ushort(0x6400)) - half(1024);
+                    tile[sg][z][r][lane] = fma(q, half2(scale.x), half2(scale.y));
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint k = 0; k < 8; ++k) {
+                half4 x[2][2];
+                #pragma unroll
+                for (uint j = 0; j < 2; ++j) {
+                    const uint start = (token_tile + j) * 2 * p.x
+                        + (block * 256 + k * 32) * 2 + m * 8 + t;
+                    x[j][0] = input[start];
+                    x[j][1] = input[start + 1];
+                }
+                #pragma unroll
+                for (uint z = 0; z < 4; ++z) {
+                    simdgroup_half8x8 b[2];
+                    #pragma unroll
+                    for (uint j = 0; j < 2; ++j) {
+                        b[j].thread_elements()[0] = x[j][0][z];
+                        b[j].thread_elements()[1] = x[j][1][z];
+                    }
+                    #pragma unroll
+                    for (uint r = 0; r < 2; ++r) {
+                        const half2 v = tile[k][z][r][lane];
+                        simdgroup_half8x8 a;
+                        a.thread_elements()[0] = v.x;
+                        a.thread_elements()[1] = v.y;
+                        #pragma unroll
+                        for (uint j = 0; j < 2; ++j)
+                            simdgroup_multiply_accumulate(sums[r][j], a, b[j], sums[r][j]);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        #pragma unroll
+        for (uint r = 0; r < 2; ++r) {
+            #pragma unroll
+            for (uint j = 0; j < 2; ++j)
+                partial[r][j] += float2(sums[r][j].thread_elements()[0], sums[r][j].thread_elements()[1]);
+        }
+    }
+    const uint row = row_tile * 8 + m;
+    #pragma unroll
+    for (uint r = 0; r < 2; ++r) {
+        #pragma unroll
+        for (uint j = 0; j < 2; ++j) {
+            const uint token = (token_tile + j) * 8 + t;
+            const uint dst = token * p.y + row + r * 8;
+            if (token < p.z) out[dst] = partial[r][j][0];
+            if (token + 1 < p.z) out[dst + p.y] = partial[r][j][1];
+        }
+    }
+}

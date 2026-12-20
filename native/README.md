@@ -2,7 +2,7 @@
 
 This experimental Rust executable runs the Glimmer 1.5 30B Q4_K model on Apple Silicon. It reads the same GGUF files as EmberKV. Its production path uses no llama.cpp, ggml or C++ bridge. Rust schedules Metal commands directly. The separate test oracle uses llama.cpp.
 
-[Apple Silicon benchmark](SILICON.md) · [Earlier Metal benchmark](TUNING.md) · [Initial results](RESULTS.md) · [Model and project credits](../CREDITS.md)
+[Fused Metal benchmark](FUSION.md) · [Previous Apple Silicon benchmark](SILICON.md) · [Earlier Metal benchmark](TUNING.md) · [Initial results](RESULTS.md) · [Model and project credits](../CREDITS.md)
 
 ## Start from the repository root
 
@@ -31,6 +31,7 @@ The script checks that the server identifies itself as `emberkv-native`. It sets
 - `./run-native` defaults to 8,192 positions, greedy selection, no draft and no disk cache.
 - `./run-native-kv` defaults to 1,048,560 positions, seven draft proposals, exact prompt lookup and a persistent cache.
 - `CONTEXT` selects a limit from 128 to 1,048,576. `DRAFT` selects zero to 15 proposals. Set `LOOKUP=0` to disable exact lookup.
+- With `DRAFT=7`, the server can test up to three [alternate proposals](src/branches.rs) in the same eight-row batch. Use `DRAFT_TREE=0` for a linear draft. Other draft widths use a linear draft. Exact prompt lookup starts at seven proposals and can grow to 31 after full matches.
 - `PREPACK_Q4=1 ./run-native-kv serve` converts projection weights once at startup. On the 48 GB M4 Pro this used an extra 1.69 GiB of Metal storage. The default leaves the weights in their more compact format. Both modes read the same GGUF files.
 - `KV_METRICS=1` prints the initial Metal allocation size in bytes. This excludes later global cache growth and memory outside Metal.
 - `./run-kv` still starts the original EmberKV server. It requires the separate top-level setup.
@@ -51,9 +52,10 @@ The server can also save the system prompt and tool definitions automatically. A
 - [GGUF](src/gguf.rs) checks the directory, row widths, offsets and tensor bounds. It uses a temporary file map to read the directory. It then reads each tensor directly into a shared Metal buffer.
 - [GPU execution](src/gpu.rs) runs 52 blocks with 32 query heads and two KV heads. Local layers use adjacent-pair RoPE. Every fourth layer uses global attention without RoPE.
 - [Quantized projections](src/quant.metal) use packed Q4_K matrix-vector operations and SIMD matrix tiles. The compact layout uses a [matrix-vector kernel](src/mv.metal) for one or two tokens. The [matrix kernels](src/project.metal) reuse packed activations across projections. The optional prepared layout uses the matrix kernels for all batch sizes. The matrix path uses FP16 operands and FP32 sums. Results can differ from other kernels.
+- [Fused kernels](src/ops.metal) pack inputs directly from the residual norm and SwiGLU. For full prefill batches the prepared profile shares each converted weight tile across 128 tokens on large projections.
 - [Token selection](src/argmax.metal) reduces each block of 4,096 target logits on the GPU. The [CPU](src/argmax.rs) selects the winner from 50 candidates per token. Equal scores favor the lowest token ID.
 - [Attention](src/attention.metal) shares key and value loads across pairs of query heads. It uses online softmax, a sigmoid output gate and an FP16 cache. Local layers use a 4,096-row circular buffer for a 2,048-token window. Global buffers grow on demand.
-- [DFlash2](src/draft.rs) projects five target residuals into a five-layer draft model. Metal computes the convolutions and draft attention. The CPU selects proposals from 16 candidates per position. The target verifies the full block. A mismatch discards the rest of that block.
+- [DFlash2](src/draft.rs) projects five target residuals into a five-layer draft model. Metal computes the convolutions and draft attention. The CPU selects proposals from 16 candidates per position. The target verifies every proposal. At the first mismatch, it can accept a matching alternate token at the same position. It discards all other branches.
 - [Persistence](src/cache.rs) stores global rows and the latest local window for both models. The loader checks the prefix, model identity, code fingerprint and checksum before it writes to Metal memory. The new kernels use a new cache directory. The first request must rebuild any prefixes from a previous version.
 
 ## Verify

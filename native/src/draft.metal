@@ -3,39 +3,61 @@
 using namespace metal;
 
 // DFlash2 uses split-half RoPE. Each lane rotates two pairs.
-kernel void draft_qk_norm(
-    device float2 *heads [[buffer(0)]],
-    device const float2 *weight [[buffer(1)]],
-    constant uint4 &params [[buffer(2)]],
-    uint2 group [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]
+inline void draft_normalize_rotate(
+    thread float2 &low,
+    thread float2 &high,
+    const device float2 *weight,
+    uint position,
+    uint lane
 ) {
-    const uint index = (group.y * params.x + group.x) * 64 + lane;
-    float2 low = heads[index];
-    float2 high = heads[index + 32];
     const float sum = simd_sum(dot(low, low) + dot(high, high));
     const float scale = rsqrt(sum / 128.0f + 1e-5f);
     low = (low * scale) * weight[lane];
     high = (high * scale) * weight[lane + 32];
     const float2 exponents = -float2(lane * 2, lane * 2 + 1) / 64.0f;
-    const float2 angle = float(params.z + group.y) * pow(float2(500000.0f), exponents);
+    const float2 angle = float(position) * pow(float2(500000.0f), exponents);
     float2 cosine;
     const float2 sine = sincos(angle, cosine);
-    heads[index] = low * cosine - high * sine;
-    heads[index + 32] = low * sine + high * cosine;
+    const float2 rotated_low = low * cosine - high * sine;
+    high = low * sine + high * cosine;
+    low = rotated_low;
 }
 
-kernel void draft_write_kv(
-    device const float *key [[buffer(0)]],
-    device const float *value [[buffer(1)]],
-    device half *key_cache [[buffer(2)]],
-    device half *value_cache [[buffer(3)]],
-    constant uint4 &params [[buffer(4)]],
-    uint index [[thread_position_in_grid]]
+// Each group handles one query or key/value head. Injection has no queries.
+kernel void draft_cache_attention(
+    device float2 *query [[buffer(0)]],
+    device const float2 *query_weight [[buffer(1)]],
+    device const float2 *key [[buffer(2)]],
+    device const float2 *key_weight [[buffer(3)]],
+    device const float2 *value [[buffer(4)]],
+    device half2 *key_cache [[buffer(5)]],
+    device half2 *value_cache [[buffer(6)]],
+    constant uint4 &params [[buffer(7)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
 ) {
-    const uint target = (params.y * 1024 + index) % (4096 * 1024);
-    key_cache[target] = half(key[index]);
-    value_cache[target] = half(value[index]);
+    const uint position = params.z + group.y;
+    // Injected leaves use their logical position before any ring copy.
+    const uint logical = position - ((params.w >> (3 * (group.y & 7))) & 7);
+    if (group.x < params.x) {
+        const uint index = (group.y * params.x + group.x) * 64 + lane;
+        float2 low = query[index];
+        float2 high = query[index + 32];
+        draft_normalize_rotate(low, high, query_weight, position, lane);
+        query[index] = low;
+        query[index + 32] = high;
+    } else {
+        const uint head = group.x - params.x;
+        const uint index = (group.y * 8 + head) * 64 + lane;
+        const uint target = ((position % 4096) * 8 + head) * 64 + lane;
+        float2 low = key[index];
+        float2 high = key[index + 32];
+        draft_normalize_rotate(low, high, key_weight, logical, lane);
+        key_cache[target] = half2(low);
+        key_cache[target + 32] = half2(high);
+        value_cache[target] = half2(value[index]);
+        value_cache[target + 32] = half2(value[index + 32]);
+    }
 }
 
 kernel void draft_attention(
@@ -113,7 +135,11 @@ kernel void draft_conv(
         const float previous = base[base_index + 6656] + dynamic[dynamic_index + 416];
         value = fma(previous, source[index - 6656], value);
     }
-    target[index] = value;
+    if (params.x == 0) {
+        target[index] = value;
+    } else {
+        target[index] = fma(1.0f, value, target[index]);
+    }
 }
 
 // 32 output rows by 16 token rows. A SIMD group owns one 16x8 tile.
@@ -174,13 +200,4 @@ kernel void draft_bf16_mm(
             target[out_token * params.y + out_row] = y[i / 32][i % 32];
         }
     }
-}
-
-kernel void draft_add(
-    device const float *source [[buffer(0)]],
-    device float *target [[buffer(1)]],
-    constant uint4 &params [[buffer(2)]],
-    uint index [[thread_position_in_grid]]
-) {
-    target[index] += source[index];
 }
