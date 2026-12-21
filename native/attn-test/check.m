@@ -23,6 +23,14 @@ static const struct attention_path paths[] = {
 };
 enum { path_count = sizeof(paths) / sizeof(paths[0]) };
 
+static void attention_args(id<MTLComputeCommandEncoder> compute, const struct attention_path *path,
+                           const uint32_t params[4]) {
+    const uint32_t gaps = 0;
+    const BOOL pair = strcmp(path->symbol, "glimmer_attention_pair") == 0;
+    if (pair) [compute setBytes:&gaps length:sizeof(gaps) atIndex:5];
+    [compute setBytes:params length:4 * sizeof(uint32_t) atIndex:pair ? 6 : 5];
+}
+
 static float sample(uint32_t index, uint32_t seed) {
     uint32_t bits = (index + seed) * 2654435761u;
     bits = (bits ^ (bits >> 15)) * 2246822519u;
@@ -197,7 +205,9 @@ static BOOL check_qkv(
         [compute setBuffer:buffers[i] offset:0 atIndex:i];
     }
     uint32_t params[4] = {query_heads, n, position, local};
-    [compute setBytes:params length:sizeof(params) atIndex:7];
+    const uint32_t gaps = 0;
+    [compute setBytes:&gaps length:sizeof(gaps) atIndex:7];
+    [compute setBytes:params length:sizeof(params) atIndex:8];
     [compute dispatchThreadgroups:MTLSizeMake(query_heads + kv_heads, n, 1)
              threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     [compute endEncoding];
@@ -249,7 +259,7 @@ static BOOL check_tree(
     id<MTLBuffer> tree_vc = new_buffer(device, vc.length);
     uint32_t tree_gaps = 0;
     for (unsigned row = spine_rows; row < tree_rows; ++row) {
-        tree_gaps |= (row - depths[row]) << (1 + 3 * row);
+        tree_gaps |= (row - depths[row]) << (3 * row);
     }
     for (unsigned d = 0; d < head_dim; ++d) {
         ((float *)norm.contents)[d] = 1.0f + sample(d, 1) / 2.0f;
@@ -298,8 +308,9 @@ static BOOL check_tree(
         for (unsigned i = 0; i < qkv_buffers.count; ++i) {
             [compute setBuffer:qkv_buffers[i] offset:0 atIndex:i];
         }
-        uint32_t qkv_params[4] = {q_heads, n, position, gaps | local};
-        [compute setBytes:qkv_params length:sizeof(qkv_params) atIndex:7];
+        uint32_t qkv_params[4] = {q_heads, n, position, local};
+        [compute setBytes:&gaps length:sizeof(gaps) atIndex:7];
+        [compute setBytes:qkv_params length:sizeof(qkv_params) atIndex:8];
         [compute dispatchThreadgroups:MTLSizeMake(q_heads + kv_heads, n, 1)
                  threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         [compute setComputePipelineState:attention];
@@ -307,8 +318,9 @@ static BOOL check_tree(
         for (unsigned i = 0; i < attention_buffers.count; ++i) {
             [compute setBuffer:attention_buffers[i] offset:0 atIndex:i];
         }
-        uint32_t attention_params[4] = {n, position, window, gaps | use_gate};
-        [compute setBytes:attention_params length:sizeof(attention_params) atIndex:5];
+        uint32_t attention_params[4] = {n, position, window, use_gate};
+        [compute setBytes:&gaps length:sizeof(gaps) atIndex:5];
+        [compute setBytes:attention_params length:sizeof(attention_params) atIndex:6];
         [compute dispatchThreadgroups:MTLSizeMake(q_heads / 2, n, 1)
                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [compute endEncoding];
@@ -412,7 +424,7 @@ static BOOL check(
     [compute setBuffer:gate offset:0 atIndex:3];
     [compute setBuffer:result offset:0 atIndex:4];
     uint32_t attention_params[4] = {batches, position, window, use_gate};
-    [compute setBytes:attention_params length:sizeof(attention_params) atIndex:5];
+    attention_args(compute, path, attention_params);
     [compute dispatchThreadgroups:MTLSizeMake(path->groups, batches, 1)
              threadsPerThreadgroup:MTLSizeMake(path->threads, 1, 1)];
     [compute endEncoding];
@@ -455,7 +467,7 @@ static double measure(
         [compute setBuffer:buffers[i] offset:0 atIndex:i];
     }
     uint32_t params[4] = {n, position, window, 1};
-    [compute setBytes:params length:sizeof(params) atIndex:5];
+    attention_args(compute, path, params);
     [compute dispatchThreadgroups:MTLSizeMake(path->groups, n, 1)
              threadsPerThreadgroup:MTLSizeMake(path->threads, 1, 1)];
     [compute endEncoding];

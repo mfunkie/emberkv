@@ -16,13 +16,56 @@ const KV_ROW_BYTES: usize = 512;
 const DRAFT_KV_ROW_BYTES: usize = 2048;
 const SWA_ROWS: usize = 2048;
 const RING_ROWS: usize = 4096;
-const _: () = assert!(crate::gpu::BATCH <= RING_ROWS - SWA_ROWS);
+// At most one prefill group plus one draft tile can follow a checkpoint
+// before save(). Those rows fit in the unused half of every local ring.
+const _: () = assert!(crate::gpu::PREFILL + 16 <= RING_ROWS - SWA_ROWS);
 const DIGEST_BYTES: usize = 32;
 const RETAIN: usize = 4;
 
 pub struct Store {
     root: PathBuf,
     has_draft: bool,
+}
+
+/// A one-shot write of an immutable, already evaluated prompt prefix.
+#[derive(Default)]
+pub struct Checkpoint<'a> {
+    pending: Option<(&'a Store, &'a [u32])>,
+    pub elapsed_ms: f64,
+}
+
+impl<'a> Checkpoint<'a> {
+    pub fn new(store: &'a Store, ids: &'a [u32]) -> Self {
+        Self {
+            pending: Some((store, ids)),
+            elapsed_ms: 0.,
+        }
+    }
+
+    pub fn flush(&mut self, model: &Model, committed: usize, end: usize) {
+        let Some((store, ids)) = self.pending else {
+            return;
+        };
+        if ids.len() > committed {
+            return;
+        }
+        self.pending = None;
+        // The GPU may read the same prefix. Its only KV writes are in
+        // [committed, end). Reject any overlap, including after a ring wrap.
+        if !prefix_intact(ids.len(), committed, end) {
+            eprintln!("Skipped expired KV checkpoint");
+            return;
+        }
+        let start = std::time::Instant::now();
+        if let Err(err) = store.save(model, ids) {
+            eprintln!("Cache write failed: {err}");
+        }
+        self.elapsed_ms = start.elapsed().as_secs_f64() * 1000.;
+    }
+}
+
+fn prefix_intact(cut: usize, committed: usize, end: usize) -> bool {
+    cut <= committed && committed <= end && end - cut <= RING_ROWS - SWA_ROWS
 }
 
 fn key(ids: &[u32]) -> String {
@@ -82,6 +125,7 @@ impl Store {
             model_identity(&mut hash, draft_path)?;
             hash.update(blake3::hash(include_bytes!("draft.metal")).as_bytes());
             hash.update(blake3::hash(include_bytes!("draft.rs")).as_bytes());
+            hash.update(blake3::hash(include_bytes!("selector.metal")).as_bytes());
         }
         // Cache values are sensitive to even small changes to the evaluation math.
         for code in [
@@ -188,7 +232,8 @@ impl Store {
         }
         let buffers = regions(model, ids.len())?;
         let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
-        // The caller provides initialized KV rows. Model::eval waits for the GPU.
+        // All commands that wrote the prefix have completed. Checkpoint::flush
+        // allows only disjoint writes to later positions during this read.
         let regions = buffers.iter().map(|region| unsafe {
             std::slice::from_raw_parts(
                 region.buffer.contents().cast::<u8>().add(region.offset),
@@ -389,6 +434,86 @@ impl CheckedEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_checkpoint_requires_disjoint_cache_rows() {
+        for cut in [256, 2048, 4093, 4096, 8191] {
+            assert!(prefix_intact(cut, cut, cut + 16));
+            assert!(prefix_intact(cut, cut + 512, cut + 528));
+            assert!(prefix_intact(cut, cut + 2040, cut + 2048));
+            assert!(!prefix_intact(cut, cut + 2040, cut + 2049));
+            assert!(!prefix_intact(cut, cut - 1, cut + 16));
+            assert!(!prefix_intact(cut, cut + 1, cut));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Glimmer weights, 20 GB Metal memory and 360 MB of temporary space"]
+    fn queued_prefill_and_concurrent_save_match_serial() -> Result<()> {
+        use crate::gpu::BATCH;
+        use std::io::Read;
+        // Start with zeros, evaluate four distinct input buffers, then
+        // verify a draft across the ring boundary during the disk write.
+        const END: usize = RING_ROWS - 3;
+        const START: usize = END - (3 * BATCH + 9);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let model = Model::new(
+            &root.join(crate::WEIGHTS),
+            8192,
+            Some(&root.join(crate::DRAFT_PATH)),
+        )?;
+        let work = tempfile::tempdir()?;
+        let store = Store {
+            root: work.path().to_owned(),
+            has_draft: true,
+        };
+        let mut ids = vec![0; END];
+        for (i, id) in ids[START..].iter_mut().enumerate() {
+            *id = (i * 467 % 10000) as u32;
+        }
+        let mut token = None;
+        for (i, part) in ids[START..].chunks(BATCH).enumerate() {
+            let pos = START + i * BATCH;
+            token = model
+                .eval(part, pos, usize::from(pos + part.len() == END))?
+                .first()
+                .copied();
+        }
+        store.save(&model, &ids)?;
+        let path = store.root.join(key(&ids));
+        let reference = work.path().join("serial");
+        fs::rename(&path, &reference)?;
+        // No outstanding GPU commands. Clear the prefix so a missed KV
+        // write in the second pass cannot inherit the reference value.
+        for region in regions(&model, END)? {
+            unsafe {
+                std::ptr::write_bytes(
+                    region.buffer.contents().cast::<u8>().add(region.offset),
+                    0,
+                    region.len,
+                )
+            };
+        }
+        let mut batch = model.eval(&ids[START..], START, 1)?;
+        assert_eq!(batch, [token.unwrap()]);
+        let mut checkpoint = Checkpoint::new(&store, &ids);
+        model.verify_draft(&mut batch, END, 7, true, &mut checkpoint)?;
+        assert!(checkpoint.pending.is_none());
+        let mut a = File::open(reference)?;
+        let mut b = File::open(path)?;
+        let mut left = vec![0; 65536];
+        let mut right = vec![0; 65536];
+        assert_eq!(a.metadata()?.len(), b.metadata()?.len());
+        loop {
+            let n = a.read(&mut left)?;
+            if n == 0 {
+                break;
+            }
+            b.read_exact(&mut right[..n])?;
+            assert!(left[..n] == right[..n], "checkpoint bytes differ");
+        }
+        Ok(())
+    }
 
     #[test]
     fn roundtrip_and_damage() -> Result<()> {

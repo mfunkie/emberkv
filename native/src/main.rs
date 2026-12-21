@@ -24,6 +24,8 @@ struct Engine {
     tokenizer: Tokenizer,
     history: Vec<u32>,
     reuse_floor: usize,
+    // The last successful prompt boundary and its greedy target prediction.
+    first_token: Option<(usize, u32)>,
     width: usize,
     store: Option<cache::Store>,
 }
@@ -69,6 +71,7 @@ impl Engine {
             tokenizer,
             history: vec![],
             reuse_floor: 0,
+            first_token: None,
             width,
             store,
         })
@@ -97,7 +100,7 @@ impl Engine {
         self.model.reserve(n, 0)?;
         let disk = store.restore(&mut self.model, &ids[..=n], 0)?;
         let mut pos = disk;
-        for part in ids[disk..n].chunks(gpu::BATCH) {
+        for part in ids[disk..n].chunks(gpu::PREFILL) {
             self.model.eval(part, pos, 0)?;
             pos += part.len();
         }
@@ -124,25 +127,23 @@ impl Engine {
             n > 0 && n < self.context && limit > 0,
             "Invalid or too long prompt"
         );
-        let cached = ids
-            .iter()
-            .zip(&self.history)
-            .take_while(|(a, b)| a == b)
-            .count()
-            .min(n - 1);
-        // Rewinding requires the entire preceding sliding window.
-        let cached = if cached < self.reuse_floor {
+        // Drop the prediction before changing any KV rows. A failed request
+        // must not associate it with another prompt of the same length.
+        let (cached, prediction) = reusable_prefix(
+            ids,
+            &self.history,
+            self.reuse_floor,
+            self.first_token.take(),
+        );
+        if cached == 0 {
             self.reuse_floor = 0;
-            0
-        } else {
-            cached
-        };
+        }
         self.history.truncate(cached);
         self.model.reserve(n, cached)?;
         let load = Instant::now();
         let disk = match &self.store {
-            Some(store) => store.restore(&mut self.model, ids, cached)?,
-            None => 0,
+            Some(store) if cached < n => store.restore(&mut self.model, ids, cached)?,
+            _ => 0,
         };
         if disk > cached {
             self.history.extend_from_slice(&ids[cached..disk]);
@@ -150,10 +151,9 @@ impl Engine {
         }
         let read_ms = load.elapsed().as_secs_f64() * 1000.;
         let cached = self.history.len();
-        let mut next = 0;
+        let mut next = prediction;
         let begin = Instant::now();
-        let mut write_ms = 0.;
-        let mut checkpoint = None;
+        let mut checkpoint = cache::Checkpoint::default();
         if let Some(store) = &self.store {
             let mut cut = n.saturating_sub(33);
             if cached < 256 && tools.as_array().is_some_and(|v| !v.is_empty()) {
@@ -165,33 +165,31 @@ impl Engine {
                 }
             }
             if cut >= 256 && cut >= cached + 128 {
-                checkpoint = Some((store, cut));
+                checkpoint = cache::Checkpoint::new(store, &ids[..cut]);
             }
         }
-        for chunk in ids[self.history.len()..].chunks(gpu::BATCH) {
+        for chunk in ids[self.history.len()..].chunks(gpu::PREFILL) {
             let pos = self.history.len();
+            self.reuse_floor = self
+                .reuse_floor
+                .max((pos + chunk.len()).saturating_sub(2048));
             let out = self
                 .model
                 .eval(chunk, pos, usize::from(pos + chunk.len() == n))?;
             self.history.extend_from_slice(chunk);
-            // Causal attention makes earlier rows independent of later tokens.
-            // Save just the prefix when a batch crosses the cut. The 4096-row
-            // ring still contains its full 2048-row window (BATCH <= 2048).
-            if let Some((store, cut)) = checkpoint {
-                if self.history.len() >= cut {
-                    let save = Instant::now();
-                    if let Err(err) = store.save(&self.model, &ids[..cut]) {
-                        eprintln!("Cache write failed: {err}");
-                    }
-                    write_ms = save.elapsed().as_secs_f64() * 1000.;
-                    checkpoint = None;
-                }
+            // Earlier checkpoints must be safe before the next prompt group.
+            // The final group can overlap its write with the first draft.
+            let end = self.history.len();
+            if end < n {
+                checkpoint.flush(&self.model, end, end);
             }
             if let Some(&t) = out.first() {
-                next = t
+                next = Some(t)
             }
         }
         self.reuse_floor = self.reuse_floor.max(n.saturating_sub(2048));
+        let first_id = next.ok_or_else(|| anyhow!("No target prediction after prefill"))?;
+        let mut next = first_id;
         let first = Instant::now();
         let mut output = prompt::Output::default();
         let mut stream = self.tokenizer.decode_stream(false);
@@ -210,6 +208,7 @@ impl Engine {
         let mut lookup_width = 7;
         // One anchor plus seven proposals occupy a single verification tile.
         let tree = self.width == 7 && env::var("DRAFT_TREE").as_deref() != Ok("0");
+        let chained = env::var("GPU_DRAFT").as_deref() != Ok("0");
         let (mut leaves, mut rescued) = (0, 0);
         while count < budget {
             count += 1;
@@ -242,22 +241,35 @@ impl Engine {
                 batch.extend(candidates[..len].iter().map(|&t| t as u32));
             }
             let from_lookup = batch.len() > 1;
-            let mut plan = branches::Plan::default();
-            if let Some(draft) = &self.model.draft {
-                if width > 0 && !from_lookup {
-                    let width = if adapt { adaptive.limit(width) } else { width };
+            let width = if from_lookup || self.model.draft.is_none() {
+                0
+            } else if adapt {
+                adaptive.limit(width)
+            } else {
+                width
+            };
+            let end = pos + batch.len() + width;
+            self.reuse_floor = self.reuse_floor.max(end.saturating_sub(2048));
+            self.model.reserve(end, pos)?;
+            let (plan, mut verified) = if width > 0 && chained {
+                self.model
+                    .verify_draft(&mut batch, pos, width, tree, &mut checkpoint)?
+            } else {
+                checkpoint.flush(&self.model, pos, pos);
+                let mut plan = branches::Plan::default();
+                if width > 0 {
+                    let draft = self.model.draft.as_ref().unwrap();
                     let (candidates, layout) =
                         draft.propose(&self.model, pos, next, width, tree)?;
                     batch.extend(candidates);
                     plan = layout;
                 }
-            }
+                (
+                    plan,
+                    self.model.forward(&batch, pos, batch.len(), None, plan)?,
+                )
+            };
             proposed += batch.len() - 1;
-            self.reuse_floor = self
-                .reuse_floor
-                .max((pos + batch.len()).saturating_sub(2048));
-            self.model.reserve(pos + batch.len(), pos)?;
-            let mut verified = self.model.forward(&batch, pos, batch.len(), None, plan)?;
             leaves += plan.leaves();
             let (hits, leaf) = plan.resolve(&batch, &verified);
             if let Some(row) = leaf {
@@ -284,21 +296,58 @@ impl Engine {
             queued.extend(&verified[..=hits]);
             next = queued.pop_front().unwrap();
         }
+        // A one-token response may never submit a decode command.
+        checkpoint.flush(&self.model, n, n);
         self.history.truncate(n + count - 1);
         let dt = first.elapsed().as_secs_f64().max(1e-9);
         let calls = output.calls(tools)?;
+        self.first_token = Some((n, first_id));
         Ok((
             json!({"prompt_tokens":n,"completion_tokens":count,"total_tokens":n+count,
         "prompt_tokens_details":{"cached_tokens":cached},"timings":{
-        "disk_tokens":disk,"disk_load_ms":read_ms,"disk_save_ms":write_ms,
+        "disk_tokens":disk,"disk_load_ms":read_ms,"disk_save_ms":checkpoint.elapsed_ms,
         "alternate_proposals":leaves,"alternate_accepted":rescued,"accepted":accepted,"drafted":proposed,"lookups":lookup_calls,"lookup_accepted":hits_lookup,
         "ttft_ms":first.duration_since(start).as_secs_f64()*1000.,
-        "prefill_tok_s":(n-cached) as f64/first.duration_since(begin).as_secs_f64(),
+        "prefill_tok_s":(n-cached) as f64/first.duration_since(begin).as_secs_f64().max(1e-9),
         "decode_tok_s":(count-1) as f64/dt}}),
             calls,
         ))
     }
 }
+// Only the same prompt may reuse its first prediction. An arbitrary
+// matching history token could instead be part of a longer user prompt.
+fn reusable_prefix(
+    ids: &[u32],
+    history: &[u32],
+    floor: usize,
+    saved: Option<(usize, u32)>,
+) -> (usize, Option<u32>) {
+    let common = matching(ids, history);
+    if common == ids.len() && common >= floor {
+        if let Some((boundary, token)) = saved {
+            if boundary == common {
+                return (common, Some(token));
+            }
+        }
+    }
+    let cached = common.min(ids.len().saturating_sub(1));
+    (if cached < floor { 0 } else { cached }, None)
+}
+
+#[test]
+fn first_prediction_requires_a_live_exact_prompt() {
+    let ids = &[1, 2, 3];
+    let old = &[1, 2, 3, 4, 5];
+    let saved = Some((3, 77));
+    assert_eq!(reusable_prefix(ids, old, 3, saved), (3, Some(77)));
+    assert_eq!(reusable_prefix(ids, ids, 0, saved), (3, Some(77)));
+    assert_eq!(reusable_prefix(ids, old, 4, saved), (0, None));
+    assert_eq!(reusable_prefix(ids, old, 0, None), (2, None));
+    assert_eq!(reusable_prefix(&[1, 2, 4], old, 0, saved), (2, None));
+    assert_eq!(reusable_prefix(&[1, 2], old, 0, saved), (1, None));
+    assert_eq!(reusable_prefix(&[1, 2, 3, 4], old, 0, saved), (3, None));
+}
+
 fn matching(proposals: &[u32], target: &[u32]) -> usize {
     proposals
         .iter()
@@ -373,3 +422,6 @@ fn main() -> Result<()> {
         ),
     }
 }
+
+#[cfg(test)]
+mod sync_test;

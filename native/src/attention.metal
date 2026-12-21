@@ -47,13 +47,14 @@ kernel void glimmer_qkv(
     device const float4 *kw [[buffer(4)]],
     device half4 *kc [[buffer(5)]],
     device half4 *vc [[buffer(6)]],
-    constant uint4 &p [[buffer(7)]],
+    device const uint &gaps [[buffer(7)]],
+    constant uint4 &p [[buffer(8)]],
     uint2 g [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
     const uint pos = p.z + g.y;
-    // Bit 0 enables RoPE and the ring. Bits 1..24 encode eight row gaps.
-    const uint logical = pos - ((p.w >> (1 + 3 * (g.y & 7))) & 7);
+    // The selector supplies three gap bits per row.
+    const uint logical = pos - ((gaps >> (3 * (g.y & 7))) & 7);
     if (g.x < p.x) {
         const uint i = (g.y * p.x + g.x) * 32 + lane;
         query[i] = glimmer_normalize(query[i], qw, logical, (p.w & 1) != 0, lane);
@@ -166,14 +167,14 @@ kernel void glimmer_attention(
 }
 
 // Dispatch 16 query-head pairs per token, with eight SIMD groups per threadgroup.
-// Buffer bindings and parameters match glimmer_attention.
 kernel void glimmer_attention_pair(
     device const float4 *queries [[buffer(0)]],
     device const half4 *key_cache [[buffer(1)]],
     device const half4 *value_cache [[buffer(2)]],
     device const float4 *gate [[buffer(3)]],
     device float4 *result [[buffer(4)]],
-    constant uint4 &params [[buffer(5)]],
+    device const uint &gaps [[buffer(5)]],
+    constant uint4 &params [[buffer(6)]],
     uint2 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd [[simdgroup_index_in_threadgroup]]
@@ -185,9 +186,9 @@ kernel void glimmer_attention_pair(
     constexpr float attention_scale = 0.08838834764831845f; // 1/sqrt(128)
     const uint partition = simd * dimensions + lane / width;
     const uint column = lane % width;
-    // Bit 0 enables the gate, bits 1..24 hold row gaps, bit 31 selects
+    // Bit 0 enables the gate and bit 31 selects
     // packed output. A leaf attends to its ancestors and itself only.
-    const uint gap = (params.w >> (1 + 3 * (group.y & 7))) & 7;
+    const uint gap = (gaps >> (3 * (group.y & 7))) & 7;
     const uint end = params.y + group.y + 1 - gap;
     const uint start = params.z > 0 && end > params.z ? end - params.z : 0;
     const uint first_head = group.x * heads;

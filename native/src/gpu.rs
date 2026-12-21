@@ -1,12 +1,15 @@
 use crate::{branches::Plan, gguf::Gguf};
 use anyhow::{anyhow, ensure, Context, Result};
 use metal::*;
-use std::{collections::HashMap, os::unix::fs::FileExt, path::Path};
+use std::{cell::RefCell, collections::HashMap, os::unix::fs::FileExt, path::Path};
 pub const D: usize = 6656;
 pub const FF: usize = 19968;
 pub const VOC: usize = 202048;
 pub const LAYERS: usize = 52;
 pub const BATCH: usize = 128;
+// Bound outstanding commands and keep every checkpoint's sliding window.
+const QUEUE_DEPTH: usize = 4;
+pub const PREFILL: usize = BATCH * QUEUE_DEPTH;
 const SHARED: MTLResourceOptions = MTLResourceOptions::StorageModeShared;
 pub fn prepare_weights() -> bool {
     std::env::var("PREPACK_Q4").as_deref() == Ok("1")
@@ -18,6 +21,7 @@ fn packed_rows(n: usize) -> usize {
 
 pub struct Gpu {
     prepared: bool,
+    upload_in_flight: RefCell<Option<CommandBuffer>>,
     pub device: Device,
     pub queue: CommandQueue,
     packed: Buffer,
@@ -35,6 +39,7 @@ impl Gpu {
             include_str!("argmax.metal"),
             include_str!("attention.metal"),
             include_str!("draft.metal"),
+            include_str!("selector.metal"),
         ]
         .join("\n");
         let lib = device
@@ -53,6 +58,7 @@ impl Gpu {
         let packed = device.new_buffer((BATCH * 5 * D * 2) as u64, SHARED);
         Ok(Self {
             prepared: prepare_weights(),
+            upload_in_flight: RefCell::new(None),
             packed,
             device,
             queue,
@@ -104,7 +110,10 @@ impl Gpu {
             original.length() == (blocks * 144) as u64,
             "Bad Q4_K byte count"
         );
-        // Drain each command's retained resources before the next tensor.
+        // Metal retains both buffers. Read the next tensor while this one
+        // converts. Limit the queue to one outstanding conversion so we
+        // never keep a second copy of the model resident.
+        self.finish_uploads()?;
         objc::rc::autoreleasepool(|| {
             let converted = self.alloc(blocks * 160);
             let command = self.queue.new_command_buffer();
@@ -117,23 +126,29 @@ impl Gpu {
                 (blocks.div_ceil(256), 1, 256),
             );
             encoder.end_encoding();
-            Self::finish(command)?;
+            command.commit();
+            self.upload_in_flight.replace(Some(command.to_owned()));
             Ok(converted)
         })
     }
-    pub fn run(
+    fn finish_uploads(&self) -> Result<()> {
+        if let Some(command) = self.upload_in_flight.take() {
+            Self::wait(&command)?;
+        }
+        Ok(())
+    }
+
+    pub fn run<const N: usize>(
         &self,
         e: &ComputeCommandEncoderRef,
         name: &str,
-        b: &[&Buffer],
+        b: &[&Buffer; N],
         p: [usize; 4],
         grid: (usize, usize, usize),
     ) {
         let (x, y, threads) = grid;
         e.set_compute_pipeline_state(&self.pipes[name]);
-        for (i, v) in b.iter().enumerate() {
-            e.set_buffer(i as u64, Some(v), 0);
-        }
+        e.set_buffers(0, &b.map(|v| Some(v.as_ref())), &[0; N]);
         let a = p.map(|v| v as u32);
         e.set_bytes(b.len() as u64, 16, a.as_ptr().cast());
         e.dispatch_thread_groups(
@@ -252,6 +267,10 @@ impl Gpu {
 
     pub fn finish(c: &CommandBufferRef) -> Result<()> {
         c.commit();
+        Self::wait(c)
+    }
+
+    fn wait(c: &CommandBufferRef) -> Result<()> {
         c.wait_until_completed();
         ensure!(
             c.status() == MTLCommandBufferStatus::Completed,
@@ -272,7 +291,8 @@ pub struct Model {
     pub embed: Buffer,
     pub head: Buffer,
     norm: Buffer,
-    ids: Buffer,
+    ids: [Buffer; QUEUE_DEPTH],
+    pub(super) layout: Buffer,
     x: Buffer,
     z: Buffer,
     q: Buffer,
@@ -365,7 +385,7 @@ impl Model {
         let draft = draft_path
             .map(|p| crate::draft::Draft::new(&gpu, cap, p))
             .transpose()?;
-        Ok(Self {
+        let model = Self {
             layers,
             cap,
             draft,
@@ -373,7 +393,8 @@ impl Model {
             embed: gpu.upload(&g, "token_embd.weight", &[D, VOC], 12)?,
             head: gpu.upload(&g, "output.weight", &[D, VOC], 12)?,
             norm: gpu.upload(&g, "output_norm.weight", &[D], 0)?,
-            ids: work(1),
+            ids: std::array::from_fn(|_| work(1)),
+            layout: gpu.alloc(12),
             x: work(D),
             z: work(D),
             q: work(4096),
@@ -386,7 +407,9 @@ impl Model {
             logits: work(VOC),
             argmax: crate::argmax::Argmax::new(&gpu),
             gpu,
-        })
+        };
+        model.gpu.finish_uploads()?;
+        Ok(model)
     }
     // Global rows grow on demand. Do not reserve 13 GiB for every short prompt.
     pub fn reserve(&mut self, needed: usize, valid: usize) -> Result<()> {
@@ -475,159 +498,253 @@ impl Model {
         );
         ensure!(
             n > 0
-                && n <= BATCH
+                && n <= PREFILL
                 && pos + n <= self.cap
-                && outputs <= n
+                && outputs <= (n - 1) % BATCH + 1
+                && (n <= BATCH || trace.is_none())
                 && ids.iter().all(|&i| (i as usize) < VOC),
             "Bad batch"
         );
         objc::rc::autoreleasepool(|| {
-            unsafe { std::ptr::copy_nonoverlapping(ids.as_ptr(), self.ids.contents().cast(), n) };
-            let gpu = &self.gpu;
-            let c = gpu.queue.new_command_buffer();
-            let e = c.new_compute_command_encoder();
-            let norm = |a, b, d, mode| gpu.run(e, "rms", &[a, b, d], [D, mode, 0, 0], (n, 1, 256));
-            gpu.run(
-                e,
-                "q4k_embed",
-                &[&self.embed, &self.ids, &self.z],
-                [D, VOC, n, 0],
-                (D / 256, n, 256),
-            );
-            norm(&self.z, &self.norm, &self.x, 0);
-            let packed = gpu.prepared || n > 2;
-            for (i, l) in self.layers.iter().enumerate() {
-                if self.draft.is_some() {
-                    if let Some(slot) = [2, 14, 26, 38, 50].iter().position(|&j| j == i) {
-                        gpu.run(
-                            e,
-                            "feature",
-                            &[&self.x, &self.features],
-                            [5, slot, 0, 0],
-                            (D / 256, n, 256),
-                        );
-                    }
-                }
-                let local = i % 4 != 3;
-                let w = &l.w;
-
-                // No later layer can observe the last block's output on
-                // non-final prefill chunks. Future tokens still need its KV.
-                let kv_only = i + 1 == LAYERS && outputs == 0 && trace.is_none();
-                let projections = [
-                    (&w["attn_k"], &self.k, 256),
-                    (&w["attn_v"], &self.v, 256),
-                    (&w["attn_q"], &self.q, 4096),
-                    (&w["attn_gate"], &self.gate, 4096),
-                ];
-                let heads = if kv_only { 0 } else { 32 };
-                let projections = &projections[..if kv_only { 2 } else { 4 }];
-                if packed && i > 0 {
-                    gpu.project_packed(e, D, n, projections);
+            // Earlier calls have drained the queue. Each command gets a
+            // distinct input buffer. Metal's ordered queue and tracked
+            // resources serialize all writes to the shared KV and scratch.
+            unsafe { self.layout.contents().cast::<u32>().write(gaps as u32) };
+            let mut commands = Vec::with_capacity(n.div_ceil(BATCH));
+            for (i, chunk) in ids.chunks(BATCH).enumerate() {
+                let offset = i * BATCH;
+                let rows = if offset + chunk.len() == n {
+                    outputs
                 } else {
-                    norm(&self.x, &w["attn_norm"], &self.z, 1);
-                    gpu.project(e, &self.z, D, n, projections);
-                }
-                gpu.run(
-                    e,
-                    "glimmer_qkv",
-                    &[
-                        &self.q,
-                        &self.k,
-                        &self.v,
-                        &w["attn_q_norm"],
-                        &w["attn_k_norm"],
-                        &l.key,
-                        &l.val,
-                    ],
-                    [heads, n, pos, local as usize | (gaps << 1)],
-                    (heads + 2, n, 32),
-                );
-                if kv_only {
-                    break;
-                }
-                gpu.run(
-                    e,
-                    "glimmer_attention_pair",
-                    &[
-                        &self.q,
-                        &l.key,
-                        &l.val,
-                        &self.gate,
-                        if packed { &gpu.packed } else { &self.att },
-                    ],
-                    [
-                        n,
-                        pos,
-                        if local { 2048 } else { 0 },
-                        1 | (gaps << 1) | ((packed as usize) << 31),
-                    ],
-                    (16, n, 256),
-                );
-                if packed {
-                    gpu.project_packed(e, 4096, n, &[(&w["attn_output"], &self.z, D)]);
-                } else {
-                    gpu.mm(e, [&w["attn_output"], &self.att, &self.z], 4096, D, n);
-                }
-                let expand = [(&w["ffn_gate"], &self.ff, FF), (&w["ffn_up"], &self.up, FF)];
-                if packed {
-                    gpu.residual_pack(
-                        e,
-                        [&self.z, &w["post_attention_norm"], &self.x, &w["ffn_norm"]],
-                        n,
-                    );
-                    gpu.project_packed(e, D, n, &expand);
-                } else {
-                    norm(&self.z, &w["post_attention_norm"], &self.x, 2);
-                    norm(&self.x, &w["ffn_norm"], &self.z, 1);
-                    gpu.project(e, &self.z, D, n, &expand);
-                }
-                gpu.down(e, [&w["ffn_down"], &self.ff, &self.up, &self.z], n);
-                if packed && i + 1 < LAYERS {
-                    gpu.residual_pack(
-                        e,
-                        [
-                            &self.z,
-                            &w["post_ffw_norm"],
-                            &self.x,
-                            &self.layers[i + 1].w["attn_norm"],
-                        ],
-                        n,
-                    );
-                } else {
-                    norm(&self.z, &w["post_ffw_norm"], &self.x, 2);
-                }
-                if let Some(t) = trace {
-                    if let Some(idx) = [0, 3, 51].iter().position(|&j| i == j) {
-                        gpu.run(
-                            e,
-                            "feature",
-                            &[&self.x, t],
-                            [3, idx, n - 1, 0],
-                            (D / 256, 1, 256),
-                        );
-                    }
-                }
+                    0
+                };
+                let input = &self.ids[i];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        chunk.as_ptr(),
+                        input.contents().cast(),
+                        chunk.len(),
+                    )
+                };
+                let c = self.gpu.queue.new_command_buffer();
+                let e = c.new_compute_command_encoder();
+                self.encode(e, input, pos + offset, chunk.len(), rows, trace);
+                e.end_encoding();
+                c.commit();
+                commands.push(c);
             }
-            if let Some(draft) = &self.draft {
-                draft.inject(gpu, e, &self.features, pos, n, gaps);
+            // Wait for the tail first. Always drain every submitted command
+            // on failure before a caller can touch shared storage again.
+            let mut status = Ok(());
+            for command in commands.into_iter().rev() {
+                status = status.and(Gpu::wait(command));
             }
-            if outputs > 0 {
-                gpu.run(
-                    e,
-                    "rms",
-                    &[&self.x, &self.norm, &self.z],
-                    [D, 1, n - outputs, 0],
-                    (outputs, 1, 256),
-                );
-                gpu.mm(e, [&self.head, &self.z, &self.logits], D, VOC, outputs);
-            }
-            // Positive scaling and tanh softcapping preserve the greedy order.
-            self.argmax.encode(gpu, e, &self.logits, outputs);
-            e.end_encoding();
-            Gpu::finish(c)?;
+            status?;
             self.argmax.read(outputs)
         })
+    }
+    // Draft and target share one serial encoder. The selector writes both
+    // token IDs and logical positions before the target reads either buffer.
+    pub fn verify_draft(
+        &self,
+        batch: &mut Vec<u32>,
+        pos: usize,
+        width: usize,
+        tree: bool,
+        checkpoint: &mut crate::cache::Checkpoint<'_>,
+    ) -> Result<(Plan, Vec<u32>)> {
+        let draft = self.draft.as_ref().context("Draft model required")?;
+        ensure!(
+            batch.len() == 1 && (batch[0] as usize) < VOC && (1..16).contains(&width),
+            "Bad draft tile"
+        );
+        let n = width + 1;
+        ensure!(
+            pos + n <= self.cap && (pos + n) * 512 <= self.layers[3].key.length() as usize,
+            "Reserve draft tile before evaluation"
+        );
+        objc::rc::autoreleasepool(|| {
+            let c = self.gpu.queue.new_command_buffer();
+            let e = c.new_compute_command_encoder();
+            draft.encode(self, e, pos, batch[0], n);
+            draft.select_gpu(
+                &self.gpu,
+                e,
+                [&self.ids[0], &self.layout],
+                batch[0],
+                n,
+                tree && n == 8,
+            );
+            self.encode(e, &self.ids[0], pos, n, n, None);
+            e.end_encoding();
+            c.commit();
+            checkpoint.flush(self, pos, pos + n);
+            Gpu::wait(c)?;
+            // Both GPU writes are complete. Validate the layout before
+            // it can affect the committed host history or cache.
+            let layout = unsafe { self.layout.contents().cast::<[u32; 3]>().read() };
+            let plan = Plan::from_gpu(layout, n)?;
+            let ids =
+                unsafe { std::slice::from_raw_parts(self.ids[0].contents().cast::<u32>(), n) };
+            ensure!(
+                ids[0] == batch[0] && ids.iter().all(|&v| (v as usize) < VOC),
+                "Invalid proposal"
+            );
+            batch.extend_from_slice(&ids[1..]);
+            Ok((plan, self.argmax.read(n)?))
+        })
+    }
+
+    fn encode(
+        &self,
+        e: &ComputeCommandEncoderRef,
+        input: &Buffer,
+        pos: usize,
+        n: usize,
+        outputs: usize,
+        trace: Option<&Buffer>,
+    ) {
+        let gpu = &self.gpu;
+        let norm = |a, b, d, mode| gpu.run(e, "rms", &[a, b, d], [D, mode, 0, 0], (n, 1, 256));
+        gpu.run(
+            e,
+            "q4k_embed",
+            &[&self.embed, input, &self.z],
+            [D, VOC, n, 0],
+            (D / 256, n, 256),
+        );
+        norm(&self.z, &self.norm, &self.x, 0);
+        let packed = gpu.prepared || n > 2;
+        for (i, l) in self.layers.iter().enumerate() {
+            if self.draft.is_some() {
+                if let Some(slot) = [2, 14, 26, 38, 50].iter().position(|&j| j == i) {
+                    gpu.run(
+                        e,
+                        "feature",
+                        &[&self.x, &self.features],
+                        [5, slot, 0, 0],
+                        (D / 256, n, 256),
+                    );
+                }
+            }
+            let local = i % 4 != 3;
+            let w = &l.w;
+
+            // No later layer can observe the last block's output on
+            // non-final prefill chunks. Future tokens still need its KV.
+            let kv_only = i + 1 == LAYERS && outputs == 0 && trace.is_none();
+            let projections = [
+                (&w["attn_k"], &self.k, 256),
+                (&w["attn_v"], &self.v, 256),
+                (&w["attn_q"], &self.q, 4096),
+                (&w["attn_gate"], &self.gate, 4096),
+            ];
+            let heads = if kv_only { 0 } else { 32 };
+            let projections = &projections[..if kv_only { 2 } else { 4 }];
+            if packed && i > 0 {
+                gpu.project_packed(e, D, n, projections);
+            } else {
+                norm(&self.x, &w["attn_norm"], &self.z, 1);
+                gpu.project(e, &self.z, D, n, projections);
+            }
+            gpu.run(
+                e,
+                "glimmer_qkv",
+                &[
+                    &self.q,
+                    &self.k,
+                    &self.v,
+                    &w["attn_q_norm"],
+                    &w["attn_k_norm"],
+                    &l.key,
+                    &l.val,
+                    &self.layout,
+                ],
+                [heads, n, pos, local as usize],
+                (heads + 2, n, 32),
+            );
+            if kv_only {
+                break;
+            }
+            gpu.run(
+                e,
+                "glimmer_attention_pair",
+                &[
+                    &self.q,
+                    &l.key,
+                    &l.val,
+                    &self.gate,
+                    if packed { &gpu.packed } else { &self.att },
+                    &self.layout,
+                ],
+                [
+                    n,
+                    pos,
+                    if local { 2048 } else { 0 },
+                    1 | ((packed as usize) << 31),
+                ],
+                (16, n, 256),
+            );
+            if packed {
+                gpu.project_packed(e, 4096, n, &[(&w["attn_output"], &self.z, D)]);
+            } else {
+                gpu.mm(e, [&w["attn_output"], &self.att, &self.z], 4096, D, n);
+            }
+            let expand = [(&w["ffn_gate"], &self.ff, FF), (&w["ffn_up"], &self.up, FF)];
+            if packed {
+                gpu.residual_pack(
+                    e,
+                    [&self.z, &w["post_attention_norm"], &self.x, &w["ffn_norm"]],
+                    n,
+                );
+                gpu.project_packed(e, D, n, &expand);
+            } else {
+                norm(&self.z, &w["post_attention_norm"], &self.x, 2);
+                norm(&self.x, &w["ffn_norm"], &self.z, 1);
+                gpu.project(e, &self.z, D, n, &expand);
+            }
+            gpu.down(e, [&w["ffn_down"], &self.ff, &self.up, &self.z], n);
+            if packed && i + 1 < LAYERS {
+                gpu.residual_pack(
+                    e,
+                    [
+                        &self.z,
+                        &w["post_ffw_norm"],
+                        &self.x,
+                        &self.layers[i + 1].w["attn_norm"],
+                    ],
+                    n,
+                );
+            } else {
+                norm(&self.z, &w["post_ffw_norm"], &self.x, 2);
+            }
+            if let Some(t) = trace {
+                if let Some(idx) = [0, 3, 51].iter().position(|&j| i == j) {
+                    gpu.run(
+                        e,
+                        "feature",
+                        &[&self.x, t],
+                        [3, idx, n - 1, 0],
+                        (D / 256, 1, 256),
+                    );
+                }
+            }
+        }
+        if let Some(draft) = &self.draft {
+            draft.inject(gpu, e, &self.features, pos, n, &self.layout);
+        }
+        if outputs > 0 {
+            gpu.run(
+                e,
+                "rms",
+                &[&self.x, &self.norm, &self.z],
+                [D, 1, n - outputs, 0],
+                (outputs, 1, 256),
+            );
+            gpu.mm(e, [&self.head, &self.z, &self.logits], D, VOC, outputs);
+        }
+        // Positive scaling and tanh softcapping preserve the greedy order.
+        self.argmax.encode(gpu, e, &self.logits, outputs);
     }
 }
 
@@ -697,6 +814,7 @@ mod tests {
             }
         }
         let prepared = gpu.prepare(&weights, K, M)?;
+        gpu.finish_uploads()?;
         assert_eq!(prepared.length(), (blocks * 160) as u64);
         for n in [1, 2, 3, 7, 8, 9, 16, 17, 37, 128] {
             let command = gpu.queue.new_command_buffer();

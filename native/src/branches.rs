@@ -11,6 +11,26 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub fn from_gpu([gaps, leaves, invalid]: [u32; 3], n: usize) -> anyhow::Result<Self> {
+        let (gaps, leaves) = (gaps as usize, leaves as usize);
+        anyhow::ensure!(invalid == 0, "Draft selector produced invalid scores");
+        anyhow::ensure!(
+            leaves <= MAX_LEAVES && (leaves == 0 || n == ROWS),
+            "Invalid leaf count"
+        );
+        let end = ROWS - leaves;
+        anyhow::ensure!(
+            gaps >> (3 * ROWS) == 0
+                && (gaps & ((1 << (3 * end)) - 1)) == 0
+                && (end..ROWS).all(|row| {
+                    let gap = (gaps >> (3 * row)) & 7;
+                    gap > 0 && gap < row && row - gap <= end
+                }),
+            "Invalid draft path"
+        );
+        Ok(Self { gaps, leaves })
+    }
+
     // Three bits per physical row encode its distance from the logical
     // position. Zero is a linear path and works for all batch sizes.
     pub fn gaps(self) -> usize {
@@ -87,6 +107,21 @@ impl Candidates {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_gpu_metadata_before_commit() {
+        let good = (6 << 21) | (4 << 18);
+        let valid = Plan::from_gpu([good, 2, 0], 8).unwrap();
+        assert_eq!(valid.leaves(), 2);
+        assert_eq!(valid.gaps(), good as usize);
+        assert!(Plan::from_gpu([good, 2, 0], 7).is_err());
+        assert!(Plan::from_gpu([0, 0, 1], 8).is_err());
+        assert!(Plan::from_gpu([good, 0, 0], 8).is_err());
+        assert!(Plan::from_gpu([0, 4, 0], 8).is_err());
+        assert!(Plan::from_gpu([7 << 21, 1, 0], 8).is_err());
+        assert!(Plan::from_gpu([(1 << 21) | (1 << 18) | (1 << 15), 3, 0], 8).is_err());
+        assert!(Plan::from_gpu([0, 0, 0], 16).is_ok());
+    }
 
     #[test]
     fn only_accept_a_leaf_at_the_first_mismatch() {
@@ -195,6 +230,27 @@ mod tests {
         );
         assert_eq!(propose(&model)?.0, proposals);
         assert_eq!(model.eval(&[predicted], POS + DEPTH + 1, 1)?, next);
+
+        // Compare the CPU selector and the single-command path across the
+        // ring boundary. Reset the same physical tile for each comparison.
+        for (width, tree) in [(1, false), (7, true), (7, false), (15, false)] {
+            let anchor = 101;
+            let (cpu_ids, cpu_plan) = model
+                .draft
+                .as_ref()
+                .unwrap()
+                .propose(&model, POS, anchor, width, tree)?;
+            let mut batch = vec![anchor];
+            batch.extend(cpu_ids);
+            let reference = model.forward(&batch, POS, batch.len(), None, cpu_plan)?;
+            let mut accelerated = vec![anchor];
+            let (gpu_plan, verified) =
+                model.verify_draft(&mut accelerated, POS, width, tree, &mut Default::default())?;
+            assert_eq!(batch, accelerated);
+            assert_eq!(cpu_plan.gaps(), gpu_plan.gaps());
+            assert_eq!(cpu_plan.leaves(), gpu_plan.leaves());
+            assert_eq!(reference, verified);
+        }
         Ok(())
     }
 }

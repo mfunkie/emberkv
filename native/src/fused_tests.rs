@@ -165,6 +165,8 @@ fn packed_attention_matches_separate_pack() -> Result<()> {
     const WIDTH: usize = HEADS * 128;
     let query = gpu.alloc(BATCH * WIDTH * 4);
     let gate = gpu.alloc(BATCH * WIDTH * 4);
+    let gaps = gpu.alloc(4);
+    init_f32(&gaps, 1, |_| 0.0);
     let attention = gpu.alloc(BATCH * WIDTH * 4);
     let expected = gpu.alloc(BATCH * WIDTH * 2);
     let key = gpu.alloc(BATCH * 512);
@@ -188,7 +190,7 @@ fn packed_attention_matches_separate_pack() -> Result<()> {
             gpu.run(
                 e,
                 "glimmer_attention_pair",
-                &[&query, &key, &value, &gate, dst],
+                &[&query, &key, &value, &gate, dst, &gaps],
                 [n, 0, 0, flags],
                 (HEADS / 2, n, 256),
             );

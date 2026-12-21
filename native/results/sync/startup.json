@@ -1,0 +1,166 @@
+{
+  "before": {
+    "startup_s": [
+      3.973493415978737,
+      3.776013583992608,
+      3.7622140839812346,
+      3.8076493340195157
+    ],
+    "requests": [
+      {
+        "answer": "37",
+        "prompt": 166,
+        "cached": 0,
+        "generated": 37,
+        "ttft_ms": 2260.590667,
+        "seconds": 3.1098567920271307
+      },
+      {
+        "answer": "37",
+        "prompt": 166,
+        "cached": 165,
+        "generated": 37,
+        "ttft_ms": 77.684375,
+        "seconds": 0.8921158330049366
+      },
+      {
+        "answer": "37",
+        "prompt": 166,
+        "cached": 165,
+        "generated": 37,
+        "ttft_ms": 77.35466600000001,
+        "seconds": 0.8906822500284761
+      },
+      {
+        "answer": "37",
+        "prompt": 166,
+        "cached": 165,
+        "generated": 37,
+        "ttft_ms": 76.650959,
+        "seconds": 0.890023417014163
+      },
+      {
+        "answer": "37",
+        "prompt": 166,
+        "cached": 165,
+        "generated": 37,
+        "ttft_ms": 75.932458,
+        "seconds": 0.8912274580216035
+      },
+      {
+        "answer": "37",
+        "prompt": 166,
+        "cached": 165,
+        "generated": 37,
+        "ttft_ms": 76.72333400000001,
+        "seconds": 0.887746624997817
+      },
+      {
+        "answer": "37",
+        "prompt": 166,
+        "cached": 165,
+        "generated": 37,
+        "ttft_ms": 76.914,
+        "seconds": 0.8927709159906954
+      },
+      {
+        "answer": "38",
+        "prompt": 166,
+        "cached": 152,
+        "generated": 36,
+        "ttft_ms": 131.78079200000002,
+        "seconds": 0.8607000409974717
+      },
+      {
+        "answer": "38",
+        "prompt": 166,
+        "cached": 165,
+        "generated": 36,
+        "ttft_ms": 76.79424999999999,
+        "seconds": 0.8064750420162454
+      }
+    ]
+  },
+  "after": {
+    "startup_s": [
+      4.490662041993346,
+      3.086892916006036,
+      3.0700973329949193,
+      3.068007417023182
+    ],
+    "requests": [
+      {
+        "answer": "37",
+        "prompt": 166,
+        "cached": 0,
+        "generated": 37,
+        "ttft_ms": 1944.4051660000002,
+        "seconds": 2.7877750410116278
+      },
+      {
+        "answer": "37",
+        "prompt": 166,
+        "cached": 166,
+        "generated": 37,
+        "ttft_ms": 0.56725,
+        "seconds": 0.8079300000099465
+      },
+      {
+        "answer": "37",
+        "prompt": 166,
+        "cached": 166,
+        "generated": 37,
+        "ttft_ms": 0.44825000000000004,
+        "seconds": 0.8140923749888316
+      },
+      {
+        "answer": "37",
+        "prompt": 166,
+        "cached": 166,
+        "generated": 37,
+        "ttft_ms": 0.408542,
+        "seconds": 0.8122168339905329
+      },
+      {
+        "answer": "37",
+        "prompt": 166,
+        "cached": 166,
+        "generated": 37,
+        "ttft_ms": 0.392958,
+        "seconds": 0.8130348750273697
+      },
+      {
+        "answer": "37",
+        "prompt": 166,
+        "cached": 166,
+        "generated": 37,
+        "ttft_ms": 0.38941600000000004,
+        "seconds": 0.8072447499725968
+      },
+      {
+        "answer": "37",
+        "prompt": 166,
+        "cached": 166,
+        "generated": 37,
+        "ttft_ms": 0.43262500000000004,
+        "seconds": 0.8128200829960406
+      },
+      {
+        "answer": "38",
+        "prompt": 166,
+        "cached": 152,
+        "generated": 36,
+        "ttft_ms": 132.977083,
+        "seconds": 0.8564294169773348
+      },
+      {
+        "answer": "38",
+        "prompt": 166,
+        "cached": 166,
+        "generated": 36,
+        "ttft_ms": 0.345792,
+        "seconds": 0.7240359169663861
+      }
+    ]
+  }
+}
