@@ -194,6 +194,7 @@ impl Engine {
         let mut output = prompt::Output::default();
         let mut stream = self.tokenizer.decode_stream(false);
         let budget = limit.min(self.context - n);
+        let trace_ids = env::var_os("TRACE_IDS").is_some();
         let mut count = 0;
         let mut queued = std::collections::VecDeque::new();
         let (mut accepted, mut proposed) = (0, 0);
@@ -209,13 +210,13 @@ impl Engine {
         // One anchor plus seven proposals occupy a single verification tile.
         let tree = self.width == 7 && env::var("DRAFT_TREE").as_deref() != Ok("0");
         let chained = env::var("GPU_DRAFT").as_deref() != Ok("0");
-        let (mut leaves, mut rescued) = (0, 0);
+        let (mut alternatives, mut rescued) = (0, 0);
         while count < budget {
             count += 1;
+            if trace_ids {
+                eprint!("{next} ");
+            }
             if let Some(piece) = stream.step(next).map_err(|e| anyhow!(e))? {
-                if env::var_os("TRACE_IDS").is_some() {
-                    eprint!("{next} ");
-                }
                 if let Some(s) = output.push(piece.as_bytes()) {
                     emit(&s)?
                 }
@@ -270,15 +271,11 @@ impl Engine {
                 )
             };
             proposed += batch.len() - 1;
-            leaves += plan.leaves();
-            let (hits, leaf) = plan.resolve(&batch, &verified);
-            if let Some(row) = leaf {
-                // Move the leaf and its next-token prediction into the linear path.
-                batch[hits] = batch[row];
-                verified[hits] = verified[row];
-                self.model.commit_leaf(pos + row, pos + hits)?;
-                rescued += 1;
-            }
+            alternatives += plan.alternates();
+            let (hits, extra) = plan.resolve(&mut batch, &mut verified, |from, to| {
+                self.model.commit_row(pos + from, pos + to)
+            })?;
+            rescued += extra;
             // Only the exact prefix commits. Subsequent writes replace rejected rows.
             self.history.extend_from_slice(&batch[..=hits]);
             accepted += hits;
@@ -306,7 +303,7 @@ impl Engine {
             json!({"prompt_tokens":n,"completion_tokens":count,"total_tokens":n+count,
         "prompt_tokens_details":{"cached_tokens":cached},"timings":{
         "disk_tokens":disk,"disk_load_ms":read_ms,"disk_save_ms":checkpoint.elapsed_ms,
-        "alternate_proposals":leaves,"alternate_accepted":rescued,"accepted":accepted,"drafted":proposed,"lookups":lookup_calls,"lookup_accepted":hits_lookup,
+        "alternate_proposals":alternatives,"alternate_accepted":rescued,"accepted":accepted,"drafted":proposed,"lookups":lookup_calls,"lookup_accepted":hits_lookup,
         "ttft_ms":first.duration_since(start).as_secs_f64()*1000.,
         "prefill_tok_s":(n-cached) as f64/first.duration_since(begin).as_secs_f64().max(1e-9),
         "decode_tok_s":(count-1) as f64/dt}}),

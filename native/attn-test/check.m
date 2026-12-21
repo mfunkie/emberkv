@@ -25,9 +25,9 @@ enum { path_count = sizeof(paths) / sizeof(paths[0]) };
 
 static void attention_args(id<MTLComputeCommandEncoder> compute, const struct attention_path *path,
                            const uint32_t params[4]) {
-    const uint32_t gaps = 0;
+    const uint32_t routes[8] = {0};
     const BOOL pair = strcmp(path->symbol, "glimmer_attention_pair") == 0;
-    if (pair) [compute setBytes:&gaps length:sizeof(gaps) atIndex:5];
+    if (pair) [compute setBytes:&routes length:sizeof(routes) atIndex:5];
     [compute setBytes:params length:4 * sizeof(uint32_t) atIndex:pair ? 6 : 5];
 }
 
@@ -205,8 +205,8 @@ static BOOL check_qkv(
         [compute setBuffer:buffers[i] offset:0 atIndex:i];
     }
     uint32_t params[4] = {query_heads, n, position, local};
-    const uint32_t gaps = 0;
-    [compute setBytes:&gaps length:sizeof(gaps) atIndex:7];
+    const uint32_t routes[8] = {0};
+    [compute setBytes:&routes length:sizeof(routes) atIndex:7];
     [compute setBytes:params length:sizeof(params) atIndex:8];
     [compute dispatchThreadgroups:MTLSizeMake(query_heads + kv_heads, n, 1)
              threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
@@ -240,7 +240,9 @@ static BOOL check_tree(
     unsigned position, unsigned window, BOOL use_gate
 ) {
     enum { tree_rows = 8, spine_rows = 5 };
-    const unsigned depths[tree_rows] = {0, 1, 2, 3, 4, 4, 3, 1};
+    // Include a second branch with a child and grandchild of its own.
+    const unsigned parents[tree_rows] = {0, 0, 1, 2, 3, 1, 5, 6};
+    const unsigned depths[tree_rows] = {0, 1, 2, 3, 4, 2, 3, 4};
     const BOOL local = window != 0;
     const unsigned cache_rows = local ? ring_tokens : position + tree_rows;
     id<MTLComputePipelineState> qkv = pipeline(device, library, @"glimmer_qkv");
@@ -257,30 +259,34 @@ static BOOL check_tree(
     id<MTLBuffer> tree_result = new_buffer(device, result.length);
     id<MTLBuffer> tree_kc = new_buffer(device, kc.length);
     id<MTLBuffer> tree_vc = new_buffer(device, vc.length);
-    uint32_t tree_gaps = 0;
+    uint32_t tree_routes[8] = {0};
     for (unsigned row = spine_rows; row < tree_rows; ++row) {
-        tree_gaps |= (row - depths[row]) << (3 * row);
+        tree_routes[row] = (tree_routes[parents[row]] << 3) | (row - depths[row]);
     }
     for (unsigned d = 0; d < head_dim; ++d) {
         ((float *)norm.contents)[d] = 1.0f + sample(d, 1) / 2.0f;
     }
 
     BOOL pass = YES;
-    // The tree pass has all leaves. Each later pass uses an ordinary chain:
-    // first the spine, then the prefix and one alternate leaf.
+    // Compare each branch against the same tokens in a linear sequence.
     for (unsigned variant = 0; variant < 2 + tree_rows - spine_rows; ++variant) {
         const BOOL is_tree = variant == 0;
         const BOOL is_spine = variant == 1;
         const unsigned leaf = variant < 2 ? 0 : spine_rows + variant - 2;
         const unsigned n = is_tree ? tree_rows : is_spine ? spine_rows : depths[leaf] + 1;
-        const uint32_t gaps = is_tree ? tree_gaps : 0;
+        uint32_t routes[8] = {0};
+        if (is_tree) memcpy(routes, tree_routes, sizeof(routes));
         id<MTLBuffer> queries = is_tree ? tree_q : q;
         id<MTLBuffer> keys = is_tree ? tree_kc : kc;
         id<MTLBuffer> values = is_tree ? tree_vc : vc;
         id<MTLBuffer> output = is_tree ? tree_result : result;
 
         for (unsigned row = 0; row < n; ++row) {
-            const unsigned source = variant >= 2 && row == n - 1 ? leaf : row;
+            unsigned source = row;
+            if (variant >= 2) {
+                source = leaf;
+                while (depths[source] > row) source = parents[source];
+            }
             for (unsigned d = 0; d < q_width; ++d) {
                 ((float *)queries.contents)[row * q_width + d] = sample(source * q_width + d, 2);
                 ((float *)gate.contents)[row * q_width + d] = sample(source * q_width + d, 3);
@@ -309,7 +315,7 @@ static BOOL check_tree(
             [compute setBuffer:qkv_buffers[i] offset:0 atIndex:i];
         }
         uint32_t qkv_params[4] = {q_heads, n, position, local};
-        [compute setBytes:&gaps length:sizeof(gaps) atIndex:7];
+        [compute setBytes:&routes length:sizeof(routes) atIndex:7];
         [compute setBytes:qkv_params length:sizeof(qkv_params) atIndex:8];
         [compute dispatchThreadgroups:MTLSizeMake(q_heads + kv_heads, n, 1)
                  threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
@@ -319,7 +325,7 @@ static BOOL check_tree(
             [compute setBuffer:attention_buffers[i] offset:0 atIndex:i];
         }
         uint32_t attention_params[4] = {n, position, window, use_gate};
-        [compute setBytes:&gaps length:sizeof(gaps) atIndex:5];
+        [compute setBytes:&routes length:sizeof(routes) atIndex:5];
         [compute setBytes:attention_params length:sizeof(attention_params) atIndex:6];
         [compute dispatchThreadgroups:MTLSizeMake(q_heads / 2, n, 1)
                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];

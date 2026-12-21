@@ -1,107 +1,147 @@
-//! A proposal tile contains one anchor, a linear path and up to three
-//! alternate leaves. Only target predictions can commit any of these rows.
+//! Each row describes its path back to the anchor. A three-bit field holds
+//! the physical row minus the logical depth for that token. Low bits refer
+//! to the row itself, then its parent and so on. Linear paths are all zero.
+use anyhow::{ensure, Result};
 
-const ROWS: usize = 8;
-const MAX_LEAVES: usize = 3;
+pub const ROWS: usize = 8;
+pub const WORDS: usize = ROWS + 1;
+// The predecessor transition is more informative than the standalone
+// logit on this checkpoint. These weights never affect target logits.
+pub const UNARY_WEIGHT: f32 = 0.75;
+pub const SCORE_SCALE: f32 = 0.95;
 
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Plan {
-    gaps: usize,
-    leaves: usize,
+    pub routes: [u32; ROWS],
 }
 
 impl Plan {
-    pub fn from_gpu([gaps, leaves, invalid]: [u32; 3], n: usize) -> anyhow::Result<Self> {
-        let (gaps, leaves) = (gaps as usize, leaves as usize);
-        anyhow::ensure!(invalid == 0, "Draft selector produced invalid scores");
-        anyhow::ensure!(
-            leaves <= MAX_LEAVES && (leaves == 0 || n == ROWS),
-            "Invalid leaf count"
-        );
-        let end = ROWS - leaves;
-        anyhow::ensure!(
-            gaps >> (3 * ROWS) == 0
-                && (gaps & ((1 << (3 * end)) - 1)) == 0
-                && (end..ROWS).all(|row| {
-                    let gap = (gaps >> (3 * row)) & 7;
-                    gap > 0 && gap < row && row - gap <= end
-                }),
-            "Invalid draft path"
-        );
-        Ok(Self { gaps, leaves })
+    pub fn from_gpu(words: [u32; WORDS], n: usize) -> Result<Self> {
+        ensure!(words[ROWS] == 0, "Draft selector produced invalid scores");
+        let mut plan = Self::default();
+        plan.routes.copy_from_slice(&words[..ROWS]);
+        ensure!(plan.routes[0] == 0, "Invalid draft anchor");
+        ensure!(n == ROWS || plan == Self::default(), "Invalid draft width");
+        for row in 1..ROWS {
+            let route = plan.routes[row];
+            let gap = route & 7;
+            let parent_gap = (route >> 3) & 7;
+            ensure!(gap < row as u32 && gap >= parent_gap, "Invalid draft depth");
+            ensure!(
+                plan.routes[plan.parent(row)] == route >> 3,
+                "Invalid draft ancestors"
+            );
+        }
+        Ok(plan)
     }
 
-    // Three bits per physical row encode its distance from the logical
-    // position. Zero is a linear path and works for all batch sizes.
-    pub fn gaps(self) -> usize {
-        self.gaps
+    fn parent(self, row: usize) -> usize {
+        let route = self.routes[row] as usize;
+        row - 1 + ((route >> 3) & 7) - (route & 7)
     }
 
-    pub fn leaves(self) -> usize {
-        self.leaves
+    fn alternate(self, row: usize) -> bool {
+        let parent = self.parent(row);
+        (parent + 1..row).any(|i| self.parent(i) == parent)
     }
 
-    pub fn resolve(self, batch: &[u32], target: &[u32]) -> (usize, Option<usize>) {
-        let end = batch.len() - self.leaves;
-        let matches = crate::matching(&batch[1..end], target);
-        let leaf = (end..batch.len()).find(|&row| {
-            let depth = row - ((self.gaps >> (3 * row)) & 7);
-            depth == matches + 1 && batch[row] == target[matches]
-        });
-        (matches + usize::from(leaf.is_some()), leaf)
+    pub fn alternates(self) -> usize {
+        (1..ROWS).filter(|&i| self.alternate(i)).count()
+    }
+
+    // Parent rows always precede children. Compact accepted rows in ascending
+    // order, so a write cannot destroy a later source. Leave the next greedy
+    // prediction after the accepted prefix, exactly as in a linear pass.
+    pub fn resolve(
+        self,
+        batch: &mut [u32],
+        target: &mut [u32],
+        mut move_cache: impl FnMut(usize, usize) -> Result<()>,
+    ) -> Result<(usize, usize)> {
+        if self == Self::default() {
+            return Ok((crate::matching(&batch[1..], target), 0));
+        }
+        let (mut parent, mut hits, mut rescues) = (0, 0, 0);
+        for row in 1..ROWS {
+            if self.parent(row) != parent || batch[row] != target[hits] {
+                continue;
+            }
+            rescues += usize::from(self.alternate(row));
+            hits += 1;
+            if row != hits {
+                move_cache(row, hits)?;
+                batch[hits] = batch[row];
+                target[hits] = target[row];
+            }
+            parent = row;
+        }
+        Ok((hits, rescues))
     }
 }
 
-#[derive(Default)]
-pub struct Candidates {
-    primary: [f32; ROWS],
-    alternatives: Vec<(f32, usize, u32)>,
-}
-
-impl Candidates {
-    // Rank paths by the product of conditional probabilities over the
-    // selector shortlist. The probabilities never affect target logits.
-    pub fn record(&mut self, depth: usize, best: (usize, f32), scores: &[(usize, f32)]) {
-        let mass: f32 = scores
-            .iter()
-            .filter(|(_, s)| s.is_finite())
-            .map(|(_, s)| (s - best.1).exp())
-            .sum();
-        let prefix = if depth == 1 {
-            1.0
+// CPU reference for draft_path. Only the draft distribution is softened.
+// Every root-to-row probability is its parent's mass times a conditional
+// probability. It cannot exceed the parent's mass, so best-first expansion
+// gives a prefix-closed tree in exactly seven additions.
+pub fn select(
+    anchor: usize,
+    count: usize,
+    tree: bool,
+    mut scores: impl FnMut(usize, usize) -> [(usize, f32); 16],
+) -> Result<(Vec<u32>, Plan)> {
+    let mut plan = Plan::default();
+    let mut ids = Vec::with_capacity(count);
+    let mut frontier = Vec::with_capacity(if tree { ROWS * 16 } else { 0 });
+    let (mut parent, mut previous, mut prefix) = (0, anchor, 1.0f32);
+    for row in 1..=count {
+        let depth = if tree {
+            parent - (plan.routes[parent] & 7) as usize + 1
         } else {
-            self.primary[depth - 1]
+            row
         };
-        self.primary[depth] = prefix / mass;
-        for &(token, score) in scores {
-            if token != best.0 && score.is_finite() {
-                self.alternatives.push((
-                    self.primary[depth] * (score - best.1).exp(),
-                    depth,
-                    token as u32,
-                ));
+        let candidates = scores(depth, previous);
+        let mut best = (0, f32::NEG_INFINITY);
+        for &(id, score) in &candidates {
+            if score > best.1 {
+                best = (id, score);
             }
         }
-    }
-
-    pub fn apply(mut self, proposals: &mut [u32]) -> Plan {
-        assert_eq!(proposals.len(), ROWS - 1);
-        self.alternatives.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut plan = Plan::default();
-        let mut deepest = 0;
-        for (probability, depth, token) in self.alternatives.into_iter().take(MAX_LEAVES) {
-            let row = ROWS - 1 - plan.leaves;
-            // Never remove a previous leaf's parent or a more probable row.
-            deepest = deepest.max(depth);
-            if deepest >= row || probability <= self.primary[row] {
-                break;
-            }
-            proposals[row - 1] = token;
-            plan.gaps |= (row - depth) << (3 * row);
-            plan.leaves += 1;
+        ensure!(
+            best.1.is_finite(),
+            "Draft selector produced no finite score"
+        );
+        if !tree {
+            previous = best.0;
+            ids.push(previous as u32);
+            continue;
         }
-        plan
+        let mass = candidates.map(|(_, s)| {
+            if s.is_finite() {
+                ((s - best.1) * SCORE_SCALE).exp()
+            } else {
+                0.
+            }
+        });
+        let scale = prefix / mass.iter().sum::<f32>();
+        for ((id, _), p) in candidates.into_iter().zip(mass) {
+            if p > 0.0 {
+                frontier.push((scale * p, parent, id));
+            }
+        }
+        // Strict comparison retains the earliest parent and shortlist rank.
+        let mut winner = 0;
+        for i in 1..frontier.len() {
+            if frontier[i].0 > frontier[winner].0 {
+                winner = i;
+            }
+        }
+        let (score, source, token) = frontier.remove(winner);
+        let gap = row - source - 1 + (plan.routes[source] & 7) as usize;
+        plan.routes[row] = (plan.routes[source] << 3) | gap as u32;
+        ids.push(token as u32);
+        (parent, previous, prefix) = (row, token, score);
     }
+    Ok((ids, plan))
 }
 
 #[cfg(test)]
@@ -109,67 +149,112 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validate_gpu_metadata_before_commit() {
-        let good = (6 << 21) | (4 << 18);
-        let valid = Plan::from_gpu([good, 2, 0], 8).unwrap();
-        assert_eq!(valid.leaves(), 2);
-        assert_eq!(valid.gaps(), good as usize);
-        assert!(Plan::from_gpu([good, 2, 0], 7).is_err());
-        assert!(Plan::from_gpu([0, 0, 1], 8).is_err());
-        assert!(Plan::from_gpu([good, 0, 0], 8).is_err());
-        assert!(Plan::from_gpu([0, 4, 0], 8).is_err());
-        assert!(Plan::from_gpu([7 << 21, 1, 0], 8).is_err());
-        assert!(Plan::from_gpu([(1 << 21) | (1 << 18) | (1 << 15), 3, 0], 8).is_err());
-        assert!(Plan::from_gpu([0, 0, 0], 16).is_ok());
-    }
-
-    #[test]
-    fn only_accept_a_leaf_at_the_first_mismatch() {
-        let plan = Plan {
-            gaps: (6 << 21) | (4 << 18),
-            leaves: 2,
-        };
-        let batch = [9, 1, 2, 3, 4, 5, 20, 10];
-        assert_eq!(plan.resolve(&batch, &[1, 2, 3, 4, 5, 20, 0, 0]), (5, None));
-        assert_eq!(
-            plan.resolve(&batch, &[1, 20, 3, 4, 5, 6, 7, 8]),
-            (2, Some(6))
-        );
-        assert_eq!(
-            plan.resolve(&batch, &[10, 20, 3, 4, 5, 6, 7, 8]),
-            (1, Some(7))
-        );
-        assert_eq!(plan.resolve(&batch, &[20, 2, 3, 4, 5, 6, 7, 8]), (0, None));
-    }
-
-    #[test]
-    fn protect_ancestors_and_ignore_invalid_alternatives() {
-        let mut candidates = Candidates::default();
-        let mut ids = [1; 7];
-        for depth in 1..8 {
-            let scores = [(1, 0.), (2, -0.1), (3, f32::NAN), (4, f32::NEG_INFINITY)];
-            candidates.record(depth, scores[0], &scores);
+    fn validate_routes_before_commit() {
+        let good = [0, 0, 1, 1, 10, 82, 11, 91, 0];
+        let valid = Plan::from_gpu(good, 8).unwrap();
+        assert_eq!(valid.parent(4), 2);
+        assert_eq!(valid.parent(5), 4);
+        assert!(Plan::from_gpu(good, 7).is_err());
+        for (i, bad) in [(0, 1), (1, 1), (2, 8), (4, 2), (5, 17), (5, 18), (8, 1)] {
+            let mut broken = good;
+            broken[i] = bad;
+            assert!(Plan::from_gpu(broken, 8).is_err(), "word {i}");
         }
-        let plan = candidates.apply(&mut ids);
-        assert_eq!(plan.leaves(), 3);
-        assert_eq!(ids, [1, 1, 1, 1, 2, 2, 2]);
-        assert_eq!(plan.gaps(), (6 << 21) | (4 << 18) | (2 << 15));
+        assert!(Plan::from_gpu([0; WORDS], 16).is_ok());
     }
 
     #[test]
-    fn confident_path_keeps_all_rows() {
-        let mut candidates = Candidates::default();
-        let mut ids = [1; 7];
-        for depth in 1..8 {
-            candidates.record(depth, (1, 0.), &[(1, 0.), (2, -10.)]);
+    fn compact_only_verified_descendants() -> Result<()> {
+        // Rows 1 and 2 are siblings. Row 3 continues 1. Rows 4 and 5
+        // continue 2. The prediction from row 5 must end the accepted path.
+        let plan = Plan::from_gpu([0, 0, 1, 1, 10, 82, 11, 91, 0], 8)?;
+        let mut batch = [9, 1, 2, 3, 4, 5, 6, 7];
+        let mut target = [2, 3, 4, 6, 5, 3, 7, 8];
+        let mut copies = Vec::new();
+        let accepted = plan.resolve(&mut batch, &mut target, |from, to| {
+            copies.push((from, to));
+            Ok(())
+        })?;
+        assert_eq!(accepted, (3, 1));
+        assert_eq!(copies, [(2, 1), (4, 2), (5, 3)]);
+        assert_eq!(batch[..4], [9, 2, 4, 5]);
+        assert_eq!(target[..4], [2, 4, 5, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn verify_every_ordered_tree_against_its_paths() -> Result<()> {
+        // Each row i can choose any of the i preceding parents (7! trees).
+        for index in 0..5040 {
+            let mut code = index;
+            let mut parents = [0; ROWS];
+            let mut depths = [0; ROWS];
+            let mut words = [0; WORDS];
+            for row in 1..ROWS {
+                let parent = code % row;
+                code /= row;
+                parents[row] = parent;
+                depths[row] = depths[parent] + 1;
+                words[row] = (words[parent] << 3) | (row - depths[row]) as u32;
+            }
+            let plan = Plan::from_gpu(words, ROWS)?;
+            for last in 0..ROWS {
+                let mut target = [99; ROWS];
+                let mut expected = vec![last as u32];
+                let mut row = last;
+                while row > 0 {
+                    target[parents[row]] = row as u32;
+                    row = parents[row];
+                    expected.push(row as u32);
+                }
+                expected.reverse();
+                let mut batch = std::array::from_fn::<_, ROWS, _>(|i| i as u32);
+                let mut cache = batch;
+                let (hits, _) = plan.resolve(&mut batch, &mut target, |from, to| {
+                    cache[to] = cache[from];
+                    Ok(())
+                })?;
+                assert_eq!(batch[..=hits], expected);
+                assert_eq!(cache[..=hits], expected);
+                assert_eq!(target[..hits], expected[1..]);
+                assert_eq!(target[hits], 99);
+            }
         }
-        assert_eq!(candidates.apply(&mut ids).gaps(), 0);
-        assert_eq!(ids, [1; 7]);
+        Ok(())
+    }
+
+    #[test]
+    fn expand_the_best_remaining_prefix() -> Result<()> {
+        let (ids, plan) = select(0, 7, true, |d, prev| {
+            let mut c = [(0, f32::NEG_INFINITY); 16];
+            c[0] = (prev * 10 + 1, 0.0);
+            if d == 1 {
+                c[1] = (2, 0.0);
+            }
+            c
+        })?;
+        assert_eq!(ids, [1, 2, 11, 21, 111, 211, 1111]);
+        assert_eq!(plan.parent(4), 2);
+        assert_eq!(plan.alternates(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_certain_path_stays_linear() -> Result<()> {
+        let (_, plan) = select(4, 7, true, |_, _| {
+            let mut c = [(0, f32::NAN); 16];
+            c[0] = (1, 1.0);
+            c[1] = (2, -100.);
+            c
+        })?;
+        assert_eq!(plan, Plan::default());
+        assert!(select(0, 7, true, |_, _| [(0, f32::NEG_INFINITY); 16]).is_err());
+        Ok(())
     }
 
     #[test]
     #[ignore = "requires both Glimmer GGUF files and about 20 GB of Metal memory"]
-    fn committed_leaf_matches_linear_cache() -> anyhow::Result<()> {
+    fn committed_branch_matches_linear_cache() -> anyhow::Result<()> {
         use crate::gpu::Model;
         use std::path::Path;
         // Start with an empty (zero-filled) synthetic prefix just before the
@@ -181,17 +266,20 @@ mod tests {
             Some(&root.join(crate::DRAFT_PATH)),
         )?;
         const POS: usize = 4093;
-        const DEPTH: usize = 2;
+        const DEPTH: usize = 3;
         let snapshot = |model: &Model| {
             let mut state = Vec::new();
             let mut collect = |buf: &metal::Buffer, bytes: usize| {
-                let off = (POS + DEPTH) * bytes;
-                assert!(off + bytes <= buf.length() as usize);
-                // No outstanding commands. All buffers use shared storage.
-                let row = unsafe {
-                    std::slice::from_raw_parts(buf.contents().cast::<u8>().add(off), bytes)
-                };
-                state.extend_from_slice(row);
+                for depth in 0..=DEPTH {
+                    let rows = buf.length() as usize / bytes;
+                    let off = (POS + depth) % rows * bytes;
+                    assert!(off + bytes <= buf.length() as usize);
+                    // No outstanding commands. All buffers use shared storage.
+                    let row = unsafe {
+                        std::slice::from_raw_parts(buf.contents().cast::<u8>().add(off), bytes)
+                    };
+                    state.extend_from_slice(row);
+                }
             };
             for l in &model.layers {
                 collect(&l.key, 512);
@@ -204,12 +292,12 @@ mod tests {
             state
         };
         let mut tokens = [101, 231, 56, 7, 15, 74, 832, 913];
-        let plan = Plan {
-            gaps: (7 - DEPTH) << 21,
-            leaves: 1,
-        };
-        let predicted = model.forward(&tokens, POS, 8, None, plan)?[7];
-        model.commit_leaf(POS + 7, POS + DEPTH)?;
+        // Physical path 0 -> 2 -> 4 -> 5 crosses the ring boundary.
+        let plan = Plan::from_gpu([0, 0, 1, 1, 10, 82, 11, 91, 0], 8)?;
+        let predicted = model.forward(&tokens, POS, 8, None, plan)?[5];
+        for (i, row) in [2, 4, 5].into_iter().enumerate() {
+            model.commit_row(POS + row, POS + i + 1)?;
+        }
         let actual = snapshot(&model);
         let propose = |model: &Model| {
             model
@@ -220,7 +308,7 @@ mod tests {
         };
         let proposals = propose(&model)?.0;
         let next = model.eval(&[predicted], POS + DEPTH + 1, 1)?;
-        tokens.swap(DEPTH, 7);
+        tokens = [101, 56, 15, 74, 231, 7, 832, 913];
         assert_eq!(model.eval(&tokens, POS, 8)?[DEPTH], predicted);
         let expected = snapshot(&model);
         assert_eq!(
@@ -247,8 +335,7 @@ mod tests {
             let (gpu_plan, verified) =
                 model.verify_draft(&mut accelerated, POS, width, tree, &mut Default::default())?;
             assert_eq!(batch, accelerated);
-            assert_eq!(cpu_plan.gaps(), gpu_plan.gaps());
-            assert_eq!(cpu_plan.leaves(), gpu_plan.leaves());
+            assert_eq!(cpu_plan, gpu_plan);
             assert_eq!(reference, verified);
         }
         Ok(())

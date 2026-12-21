@@ -2,7 +2,7 @@
 
 This experimental Rust executable runs the Glimmer 1.5 30B Q4_K model on Apple Silicon. It reads the same GGUF files as EmberKV. Its production path uses no llama.cpp, ggml or C++ bridge. Rust schedules Metal commands directly. The separate test oracle uses llama.cpp.
 
-[Q4_K matrix benchmark](KERNELS.md) · [CPU and GPU benchmark](SYNC.md) · [Fused Metal benchmark](FUSION.md) · [Previous Apple Silicon benchmark](SILICON.md) · [Earlier Metal benchmark](TUNING.md) · [Initial results](RESULTS.md) · [Model and project credits](../CREDITS.md)
+[Speculative decoding benchmark](SPECULATION.md) · [Q4_K matrix benchmark](KERNELS.md) · [CPU and GPU benchmark](SYNC.md) · [Fused Metal benchmark](FUSION.md) · [Previous Apple Silicon benchmark](SILICON.md) · [Earlier Metal benchmark](TUNING.md) · [Initial results](RESULTS.md) · [Model and project credits](../CREDITS.md)
 
 ## Start from the repository root
 
@@ -32,7 +32,7 @@ The script checks that the server identifies itself as `emberkv-native`. It sets
 - `./run-native-kv` defaults to 1,048,560 positions, seven draft proposals, exact prompt lookup and a persistent cache.
 - `CONTEXT` selects a limit from 128 to 1,048,576. `DRAFT` selects zero to 15 proposals. Set `LOOKUP=0` to disable exact lookup.
 - The GPU selects draft tokens by default. Set `GPU_DRAFT=0` to use the reference CPU selector. Both paths require target verification.
-- With `DRAFT=7`, the server can test up to three [alternate proposals](src/branches.rs) in the same eight-row batch. Use `DRAFT_TREE=0` for a linear draft. Other draft widths use a linear draft. Exact prompt lookup starts at seven proposals and can grow to 31 after full matches.
+- With `DRAFT=7`, the [draft tree](src/branches.rs) fills seven proposal slots in order of estimated path probability. Any proposal can have children. The target verifies all seven in one batch with the anchor token. Use `DRAFT_TREE=0` for a linear draft. Other draft widths use a linear draft. Exact prompt lookup starts at seven proposals and can grow to 31 after full matches.
 - `PREPACK_Q4=1 ./run-native-kv serve` converts projection weights once at startup. Each prepared block now occupies the same 144 bytes as the original Q4_K block. The default keeps the original layout. Both modes read the same GGUF files.
 - `KV_METRICS=1` prints the initial Metal allocation size in bytes. This excludes later global cache growth and memory outside Metal.
 - `./run-kv` still starts the original EmberKV server. It requires the separate top-level setup.
@@ -58,7 +58,7 @@ The server can also save the system prompt and tool definitions automatically. A
 - [Fused kernels](src/ops.metal) pack inputs directly from the residual norm and SwiGLU. On large projections the prepared profile shares each weight tile across six to eight SIMD groups. A final group of one to eight tokens uses the verification kernel.
 - [Token selection](src/argmax.metal) reduces each block of 4,096 target logits on the GPU. The [CPU](src/argmax.rs) selects the winner from 50 candidates per token. Equal scores favor the lowest token ID.
 - [Attention](src/attention.metal) shares key and value loads across pairs of query heads. It uses online softmax, a sigmoid output gate and an FP16 cache. Local layers use a 4,096-row circular buffer for a 2,048-token window. Global buffers grow on demand.
-- [DFlash2](src/draft.rs) projects five target residuals into a five-layer draft model. Metal computes the convolutions and draft attention. The [Metal selector](src/selector.metal) chooses proposals from 16 candidates per position. A single command buffer covers the draft, proposal selection and target verification. The target verifies every proposal. At the first mismatch, it can accept a matching alternate token at the same position. It discards all other branches.
+- [DFlash2](src/draft.rs) projects five target residuals into a five-layer draft model. Metal computes the convolutions and draft attention. The [Metal selector](src/selector.metal) chooses proposals from 16 candidates per position. A single command buffer covers the draft, proposal selection and target verification. The target verifies every proposal. It follows only children that match the target prediction for the accepted parent. It moves the accepted path and its KV rows into contiguous positions. It discards all other branches.
 - [Persistence](src/cache.rs) stores global rows and the latest local window for both models. The loader checks the prefix, model identity, code fingerprint and checksum before it writes to Metal memory. The CPU can save a completed prefix while the first draft writes to separate cache rows. The new kernels use a new cache directory. The first request must rebuild any prefixes from a previous version.
 
 ## Verify
@@ -72,7 +72,8 @@ otool -L native/target/release/emberkv-native
 native/reference.sh
 .venv/bin/python native/bench.py current meta native prepared
 .venv/bin/python native/bench.py --tiles prepared
+.venv/bin/python native/bench.py --check-ids --extended prepared prepared-target
 CONTEXT=1048560 LOOKUP=1 .venv/bin/python native/restart.py
 ```
 
-The last four tests require model files. The reference test also needs the original EmberKV build. The Meta benchmark uses the separate Meta server launcher at `../glimmer`. The benchmark starts and stops each server. It writes raw JSON files under `target/`. The restart test deletes its temporary cache.
+The last five tests require model files. The reference test also needs the original EmberKV build. The Meta benchmark uses the separate Meta server launcher at `../glimmer`. The benchmark starts and stops each server. It writes raw JSON files under `target/`. The `--check-ids` option compares every output token ID across profiles. The `prepared-target` profile disables both the draft and prompt lookup. The restart test deletes its temporary cache.

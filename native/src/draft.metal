@@ -32,14 +32,14 @@ kernel void draft_cache_attention(
     device const float2 *value [[buffer(4)]],
     device half2 *key_cache [[buffer(5)]],
     device half2 *value_cache [[buffer(6)]],
-    device const uint &gaps [[buffer(7)]],
+    device const uint *routes [[buffer(7)]],
     constant uint4 &params [[buffer(8)]],
     uint2 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
     const uint position = params.z + group.y;
     // Injected leaves use their logical position before any ring copy.
-    const uint logical = position - (params.x == 0 ? ((gaps >> (3 * (group.y & 7))) & 7) : 0);
+    const uint logical = position - (params.x == 0 ? (routes[group.y & 7] & 7) : 0);
     if (group.x < params.x) {
         const uint index = (group.y * params.x + group.x) * 64 + lane;
         float2 low = query[index];

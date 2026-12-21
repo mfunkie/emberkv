@@ -1,0 +1,30 @@
+[
+  {
+    "case": "cold",
+    "seconds": 12.927,
+    "first_text_s": 12.638,
+    "usage": {
+      "input": 1445,
+      "output": 20,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 1465
+    },
+    "response_chars": 19,
+    "status": 0
+  },
+  {
+    "case": "repeat",
+    "seconds": 0.976,
+    "first_text_s": 0.688,
+    "usage": {
+      "input": 0,
+      "output": 20,
+      "cacheRead": 1445,
+      "cacheWrite": 0,
+      "totalTokens": 1465
+    },
+    "response_chars": 19,
+    "status": 0
+  }
+]

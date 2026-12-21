@@ -156,12 +156,12 @@ kernel void draft_transitions(
         const float b = as_type<float>(uint(successor[next.x * 256 + j]) << 16);
         transition += (a * gate[(row + 1) * 256 + j]) * b;
     }
-    scores[row * 256 + index] = as_type<float>(next.y) + transition;
+    scores[row * 256 + index] = (p.z ? as_type<float>(p.z) : 1.0f) * as_type<float>(next.y) + transition;
 }
 
-// A single SIMD group follows the predecessor chain. The first 16 lanes
-// each own a shortlist column. Keep the three best alternatives per lane.
-// Ties favor earlier depths, then earlier shortlist entries, as on the CPU.
+// Each of the first 16 lanes holds one candidate per expanded parent.
+// Visit the seven most probable prefixes in best-first order. A parent
+// always precedes its children. Break ties by parent, then shortlist rank.
 kernel void draft_path(
     device const uint2 *shortlist [[buffer(0)]],
     device const float *scores [[buffer(1)]],
@@ -171,51 +171,40 @@ kernel void draft_path(
     uint lane [[thread_index_in_simdgroup]]
 ) {
     if (lane == 0) ids[0] = p.x;
-    float primary[8];
-    float prob[3] = {};
-    uint alt[3] = {};
     uint previous = 0, invalid = 0;
-    float prefix = 1;
-    for (uint row = 0; row < p.y; ++row) {
-        const float score = lane < 16 ? scores[row * 256 + previous * 16 + lane] : -INFINITY;
+    float prefix = 1.0f;
+    float pending[7];
+    uint route[8] = {};
+    for (uint row = 1; row <= p.y; ++row) {
+        const uint depth = p.z ? row - (route[row - 1] & 7) : row;
+        const float score = lane < 16 ? scores[(depth - 1) * 256 + previous * 16 + lane] : -INFINITY;
         const bool finite = (as_type<uint>(score) & 0x7fffffff) < 0x7f800000;
         const float best = simd_max(finite ? score : -INFINITY);
         const uint winner = simd_min(finite && score == best ? lane : 16u);
         invalid |= uint(winner == 16 || simd_any(as_type<uint>(score) == 0x7f800000));
         previous = winner & 15;
-        if (lane == 0) ids[row + 1] = shortlist[row * 16 + previous].x;
+        uint chosen_depth = depth;
         if (p.z) {
-            const float mass = finite ? exp(score - best) : 0.0f;
-            prefix /= max(1.0f, simd_sum(mass));
-            primary[row + 1] = prefix;
-            float q = lane == winner ? 0 : prefix * mass;
-            uint id = row * 16 + lane;
-            for (uint j = 0; j < 3; ++j) {
-                if (q > prob[j] || (q == prob[j] && id < alt[j])) {
-                    const float old = prob[j]; prob[j] = q; q = old;
-                    const uint key = alt[j]; alt[j] = id; id = key;
+            const float mass = finite ? exp(as_type<float>(p.w) * (score - best)) : 0.0f;
+            pending[row - 1] = (prefix / max(1.0f, simd_sum(mass))) * mass;
+            float local = pending[0];
+            uint source = 0;
+            for (uint j = 1; j < row; ++j) {
+                if (pending[j] > local) {
+                    source = j;
+                    local = pending[j];
                 }
             }
+            prefix = simd_max(local);
+            const uint key = simd_min(local == prefix ? source * 16 + lane : ~0u);
+            const uint parent = key / 16;
+            previous = key % 16;
+            if (lane == previous) pending[parent] = -1.0f;
+            chosen_depth = parent + 1 - (route[parent] & 7);
+            route[row] = (route[parent] << 3) | (row - chosen_depth);
         }
+        if (lane == 0) ids[row] = shortlist[(chosen_depth - 1) * 16 + previous].x;
     }
-    uint gaps = 0, leaves = 0, deepest = 0;
-    if (p.z) {
-        uint cursor = 0;
-        for (uint row = 7; row >= 5; --row) {
-            const float q = simd_max(prob[cursor]);
-            const uint key = simd_min(prob[cursor] == q ? alt[cursor] : ~0u);
-            const uint depth = key / 16 + 1;
-            deepest = max(deepest, depth);
-            if (deepest >= row || q <= primary[row]) break;
-            if (lane == 0) ids[row] = shortlist[key].x;
-            gaps |= (row - depth) << (3 * row);
-            leaves++;
-            cursor += uint(alt[cursor] == key);
-        }
-    }
-    if (lane == 0) {
-        layout[0] = gaps;
-        layout[1] = leaves;
-        layout[2] = invalid;
-    }
+    if (lane < 8) layout[lane] = route[lane];
+    if (lane == 0) layout[8] = invalid;
 }

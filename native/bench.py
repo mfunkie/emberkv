@@ -1,5 +1,6 @@
 """Run one test server at a time. Requires the ports to be free."""
 
+import hashlib
 import json
 import os
 import socket
@@ -39,6 +40,34 @@ def extra_jobs():
     )
 
 
+def varied_jobs():
+    yield (
+        "typescript",
+        "Write a TypeScript function to group an array of records by a property. "
+        "Preserve the input order. Show an example and a unit test.",
+        192,
+    )
+    yield (
+        "prose",
+        "In plain English, explain why the seasons change. Include a comparison "
+        "of the two hemispheres and a concrete example.",
+        192,
+    )
+    yield (
+        "edit",
+        "Suggest a fix for this Python function, show a diff, and explain two edge cases."
+        "\ndef average(xs):\n    return sum(xs) / len(xs)\n",
+        192,
+    )
+    yield (
+        "json",
+        "Return a JSON array of objects for days 1 through 12. Each object must have "
+        "keys day, weekday, and hours. Start on Monday and use 8 hours on weekdays, "
+        "zero on weekends. Output only JSON.",
+        192,
+    )
+
+
 def tile_sweep(client, url, model):
     """Time one-token replies with exact suffix lengths on a warm native server."""
 
@@ -73,7 +102,28 @@ def tile_sweep(client, url, model):
     return rows
 
 
-def suite(name, extended=False, tiles=False):
+def output_ids(log, rows):
+    """Split TRACE_IDS by actual generation counts. Fail on incomplete traces."""
+    tokens = [
+        int(token)
+        for line in Path(log).read_text().splitlines()
+        if all(part.isdecimal() for part in line.split())
+        for token in line.split()
+    ]
+    if len(tokens) != sum(row["generated"] for row in rows):
+        raise ValueError(f"Incomplete token trace in {log}")
+    offset = 0
+    by_case = {}
+    for row in rows:
+        end = offset + row["generated"]
+        ids = tokens[offset:end]
+        by_case[row["case"]] = ids
+        row["token_sha256"] = hashlib.sha256(" ".join(map(str, ids)).encode()).hexdigest()
+        offset = end
+    return by_case
+
+
+def suite(name, extended=False, tiles=False, varied=False, check_ids=False):
     for port in [8765, 8766]:
         with socket.socket() as s:
             if s.connect_ex(("127.0.0.1", port)) == 0:
@@ -86,6 +136,7 @@ def suite(name, extended=False, tiles=False):
         "before": "./target/native-before",
         "prepared-before": "./target/native-prepared-before",
         "prepared-linear": "./run-native-kv",
+        "prepared-target": "./run-native-kv",
         "direct": "./run-native",
         "plain": "./run",
     }[name]
@@ -100,6 +151,7 @@ def suite(name, extended=False, tiles=False):
         for key in (
             "DRAFT",
             "DRAFT_TREE",
+            "GPU_DRAFT",
             "PREPACK_Q4",
             "CONTEXT",
             "KV",
@@ -112,13 +164,17 @@ def suite(name, extended=False, tiles=False):
             "GGML_METAL_Q4_K_PACKED_MMA",
         ):
             env.pop(key, None)
-        if name in ("prepared", "prepared-before", "prepared-linear"):
+        if name in ("prepared", "prepared-before", "prepared-linear", "prepared-target"):
             env["PREPACK_Q4"] = "1"
+        if name == "prepared-target":
+            env.update(DRAFT="0", LOOKUP="0")
         if name == "prepared-linear":
             env["DRAFT_TREE"] = "0"
         if name in ("before", "prepared-before"):
             # Run a saved native release with the same profile as run-native-kv.
             env.update(PERSIST_KV="1", DRAFT="7", LOOKUP="1", CONTEXT="1048560")
+        if check_ids:
+            env["TRACE_IDS"] = "1"
         start = time.perf_counter()
         server = subprocess.Popen([command, "serve"], stdout=log, stderr=log, env=env)
         try:
@@ -148,6 +204,8 @@ def suite(name, extended=False, tiles=False):
             ]
             if extended:
                 cases.extend(extra_jobs())
+            if varied:
+                cases.extend(varied_jobs())
             for label, prompt, limit in cases:
                 body = {
                     "model": model,
@@ -211,6 +269,10 @@ def suite(name, extended=False, tiles=False):
             except subprocess.TimeoutExpired:
                 server.kill()
                 server.wait()
+    if check_ids:
+        by_case = output_ids(log.name, results)
+        Path(f"target/{name}-results.json").write_text(json.dumps(results, indent=2) + "\n")
+        return by_case
 
 
 if __name__ == "__main__":
@@ -223,10 +285,29 @@ if __name__ == "__main__":
     parser.add_argument(
         "--tiles", action="store_true", help="measure native prefill at ten batch sizes"
     )
+    parser.add_argument(
+        "--varied", action="store_true", help="append TypeScript, prose, edit and JSON requests"
+    )
+    parser.add_argument(
+        "--check-ids", action="store_true",
+        help="compare all output token IDs across native profiles, save per-case digests",
+    )
     parser.add_argument("profiles", nargs="+")
     args = parser.parse_args()
     tile_profiles = {"prepared", "prepared-before", "native", "before"}
     if args.tiles and not set(args.profiles) <= tile_profiles:
         parser.error("--tiles requires a native KV profile")
+    if args.check_ids:
+        supported = tile_profiles | {"direct", "prepared-target", "prepared-linear"}
+        if args.tiles or not set(args.profiles) <= supported:
+            parser.error("--check-ids requires native profiles without --tiles")
+    reference = None
     for name in args.profiles:
-        suite(name, args.extended, args.tiles)
+        ids = suite(name, args.extended, args.tiles, args.varied, args.check_ids)
+        if args.check_ids:
+            if reference is None:
+                reference = ids
+            for label, expected in reference.items():
+                if ids[label] != expected:
+                    raise ValueError(f"Output token mismatch for {name} on {label}")
+            print(name, sum(map(len, ids.values())), "output IDs checked", flush=True)

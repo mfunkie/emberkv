@@ -1,6 +1,6 @@
 //! DFlash2 decoder for the Muse Glimmer 1.5 draft checkpoint.
 use crate::{
-    branches::{Candidates, Plan},
+    branches::{self, Plan},
     gguf::{Gguf, Value},
     gpu::{Gpu, Model, BATCH, D, FF, VOC},
 };
@@ -403,7 +403,17 @@ impl Draft {
         tree: bool,
     ) {
         let rows = n - 1;
-        let params = [last as usize, rows, tree as usize, 0];
+        // A zero third word selects the unmodified linear selector.
+        let params = [
+            last as usize,
+            rows,
+            if tree {
+                branches::UNARY_WEIGHT.to_bits() as usize
+            } else {
+                0
+            },
+            branches::SCORE_SCALE.to_bits() as usize,
+        ];
         gpu.run(
             e,
             "draft_top16_tiles",
@@ -463,7 +473,7 @@ impl Draft {
         );
     }
 
-    fn select(&self, mut previous: usize, n: usize, tree: bool) -> Result<(Vec<u32>, Plan)> {
+    fn select(&self, previous: usize, n: usize, tree: bool) -> Result<(Vec<u32>, Plan)> {
         // Shared buffers can be read after the GPU command finishes.
         let logits =
             unsafe { std::slice::from_raw_parts(self.logits.contents().cast::<f32>(), n * VOC) };
@@ -479,15 +489,14 @@ impl Draft {
             std::slice::from_raw_parts(self.selector_successor.contents().cast::<u16>(), VOC * RANK)
         };
 
-        let mut result = Vec::with_capacity(n - 1);
-        let mut paths = Candidates::default();
-        for row in 1..n {
-            let candidates = top_k(&logits[row * VOC..][..VOC]);
+        // Siblings can share a depth. Reuse that row's top-16 reduction.
+        let mut lists = [None; BLOCK];
+        branches::select(previous, n - 1, tree, |row, previous| {
+            let candidates = *lists[row].get_or_insert_with(|| top_k(&logits[row * VOC..][..VOC]));
             let gate = &gates[row * RANK..][..RANK];
             let predecessor = &prev[previous * RANK..][..RANK];
             let condition: [f32; RANK] =
                 std::array::from_fn(|i| decode_bf16(predecessor[i]) * gate[i]);
-            let mut best = (0, f32::NEG_INFINITY);
             let mut scores = [(0, 0.0); TOP_K];
             for ((candidate, unary), dest) in candidates.into_iter().zip(&mut scores) {
                 let successor = &next[candidate * RANK..][..RANK];
@@ -496,28 +505,11 @@ impl Draft {
                     .zip(successor)
                     .map(|(&c, &s)| c * decode_bf16(s))
                     .sum();
-                let score = unary + transition;
+                let score = (if tree { branches::UNARY_WEIGHT } else { 1.0 }) * unary + transition;
                 *dest = (candidate, score);
-                if score > best.1 {
-                    best = (candidate, score);
-                }
             }
-            ensure!(
-                best.1.is_finite(),
-                "Draft selector produced no finite score"
-            );
-            if tree {
-                paths.record(row, best, &scores);
-            }
-            previous = best.0;
-            result.push(previous as u32);
-        }
-        let plan = if tree {
-            paths.apply(&mut result)
-        } else {
-            Plan::default()
-        };
-        Ok((result, plan))
+            scores
+        })
     }
 }
 

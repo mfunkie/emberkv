@@ -37,24 +37,22 @@ fn compare_draft_submissions() -> Result<()> {
             };
             Ok((start.elapsed().as_secs_f64() * 1e3, batch, plan, target))
         };
-        let (cpu, gpu) = if cycle % 2 == 0 {
+        let (cpu, mut gpu) = if cycle % 2 == 0 {
             (run(false)?, run(true)?)
         } else {
             let gpu = run(true)?;
             (run(false)?, gpu)
         };
         assert_eq!(cpu.1, gpu.1, "proposal mismatch at {pos}");
-        assert_eq!(cpu.2.gaps(), gpu.2.gaps());
-        assert_eq!(cpu.2.leaves(), gpu.2.leaves());
+        assert_eq!(cpu.2, gpu.2);
         assert_eq!(cpu.3, gpu.3, "target mismatch at {pos}");
         if cycle >= 4 {
             samples.push([cpu.0, gpu.0]);
         }
-        let (hits, leaf) = gpu.2.resolve(&gpu.1, &gpu.3);
-        if let Some(row) = leaf {
-            model.commit_leaf(pos + row, pos + hits)?;
-        }
-        anchor = gpu.3[leaf.unwrap_or(hits)];
+        let (hits, _) = gpu.2.resolve(&mut gpu.1, &mut gpu.3, |from, to| {
+            model.commit_row(pos + from, pos + to)
+        })?;
+        anchor = gpu.3[hits];
         pos += hits + 1;
     }
     println!("paired_ms {}", serde_json::to_string(&samples)?);

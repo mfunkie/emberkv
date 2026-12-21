@@ -1,4 +1,7 @@
-use crate::{branches::Plan, gguf::Gguf};
+use crate::{
+    branches::{Plan, ROWS, WORDS},
+    gguf::Gguf,
+};
 use anyhow::{anyhow, ensure, Context, Result};
 use metal::*;
 use std::{cell::RefCell, collections::HashMap, os::unix::fs::FileExt, path::Path};
@@ -409,7 +412,7 @@ impl Model {
             head: gpu.upload(&g, "output.weight", &[D, VOC], 12)?,
             norm: gpu.upload(&g, "output_norm.weight", &[D], 0)?,
             ids: std::array::from_fn(|_| work(1)),
-            layout: gpu.alloc(12),
+            layout: gpu.alloc(WORDS * 4),
             x: work(D),
             z: work(D),
             q: work(4096),
@@ -459,10 +462,10 @@ impl Model {
     pub fn eval(&self, ids: &[u32], pos: usize, outputs: usize) -> Result<Vec<u32>> {
         self.forward(ids, pos, outputs, None, Plan::default())
     }
-    // A branch occupies an unused physical row. Only an exact target match
+    // A node may follow a sibling in physical memory. Only a target match
     // may move it into the linear history. The GPU already used its logical
     // position for RoPE. Global, sliding and draft caches all move together.
-    pub fn commit_leaf(&mut self, from: usize, to: usize) -> Result<()> {
+    pub fn commit_row(&mut self, from: usize, to: usize) -> Result<()> {
         fn copy(buf: &Buffer, from: usize, to: usize, bytes: usize) -> Result<()> {
             ensure!(
                 from.max(to) < buf.length() as usize / bytes && !buf.contents().is_null(),
@@ -502,9 +505,8 @@ impl Model {
         plan: Plan,
     ) -> Result<Vec<u32>> {
         let n = ids.len();
-        let gaps = plan.gaps();
         ensure!(
-            gaps == 0 || (n == 8 && outputs == n),
+            plan == Plan::default() || (n == 8 && outputs == n),
             "Branches require a full verification tile"
         );
         ensure!(
@@ -524,7 +526,12 @@ impl Model {
             // Earlier calls have drained the queue. Each command gets a
             // distinct input buffer. Metal's ordered queue and tracked
             // resources serialize all writes to the shared KV and scratch.
-            unsafe { self.layout.contents().cast::<u32>().write(gaps as u32) };
+            unsafe {
+                self.layout
+                    .contents()
+                    .cast::<[u32; ROWS]>()
+                    .write(plan.routes)
+            };
             let mut commands = Vec::with_capacity(n.div_ceil(BATCH));
             for (i, chunk) in ids.chunks(BATCH).enumerate() {
                 let offset = i * BATCH;
@@ -597,7 +604,7 @@ impl Model {
             Gpu::wait(c)?;
             // Both GPU writes are complete. Validate the layout before
             // it can affect the committed host history or cache.
-            let layout = unsafe { self.layout.contents().cast::<[u32; 3]>().read() };
+            let layout = unsafe { self.layout.contents().cast::<[u32; WORDS]>().read() };
             let plan = Plan::from_gpu(layout, n)?;
             let ids =
                 unsafe { std::slice::from_raw_parts(self.ids[0].contents().cast::<u32>(), n) };

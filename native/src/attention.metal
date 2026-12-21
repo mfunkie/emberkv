@@ -47,14 +47,14 @@ kernel void glimmer_qkv(
     device const float4 *kw [[buffer(4)]],
     device half4 *kc [[buffer(5)]],
     device half4 *vc [[buffer(6)]],
-    device const uint &gaps [[buffer(7)]],
+    device const uint *routes [[buffer(7)]],
     constant uint4 &p [[buffer(8)]],
     uint2 g [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
     const uint pos = p.z + g.y;
-    // The selector supplies three gap bits per row.
-    const uint logical = pos - ((gaps >> (3 * (g.y & 7))) & 7);
+    // The low three bits hold this row's offset from its logical position.
+    const uint logical = pos - (routes[g.y & 7] & 7);
     if (g.x < p.x) {
         const uint i = (g.y * p.x + g.x) * 32 + lane;
         query[i] = glimmer_normalize(query[i], qw, logical, (p.w & 1) != 0, lane);
@@ -173,7 +173,7 @@ kernel void glimmer_attention_pair(
     device const half4 *value_cache [[buffer(2)]],
     device const float4 *gate [[buffer(3)]],
     device float4 *result [[buffer(4)]],
-    device const uint &gaps [[buffer(5)]],
+    device const uint *routes [[buffer(5)]],
     constant uint4 &params [[buffer(6)]],
     uint2 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
@@ -188,7 +188,8 @@ kernel void glimmer_attention_pair(
     const uint column = lane % width;
     // Bit 0 enables the gate and bit 31 selects
     // packed output. A leaf attends to its ancestors and itself only.
-    const uint gap = (gaps >> (3 * (group.y & 7))) & 7;
+    const uint route = routes[group.y & 7];
+    const uint gap = route & 7;
     const uint end = params.y + group.y + 1 - gap;
     const uint start = params.z > 0 && end > params.z ? end - params.z : 0;
     const uint first_head = group.x * heads;
@@ -217,7 +218,10 @@ kernel void glimmer_attention_pair(
             const uint key = start + partition + step * parts;
             const bool valid = phase == 0 || key < end;
             const uint safe_key = phase == 0 ? key : min(key, end - 1);
-            const uint physical = safe_key + (safe_key + 1 == end ? gap : 0);
+            // The oldest field (the anchor) is always zero. Earlier prompt
+            // keys therefore use the ordinary linear cache address too.
+            const uint back = min(end - 1 - safe_key, 7u);
+            const uint physical = safe_key + ((route >> (3 * back)) & 7);
             const uint slot = params.z ? physical % 4096 : physical;
             const uint index = (slot * 2 + kv_head) * 32 + column;
             float4 k[dimensions], v[dimensions];
