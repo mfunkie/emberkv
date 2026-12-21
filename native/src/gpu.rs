@@ -16,7 +16,7 @@ pub fn prepare_weights() -> bool {
 }
 
 fn packed_rows(n: usize) -> usize {
-    n.next_multiple_of(if n <= 8 { 8 } else { 16 })
+    n.next_multiple_of(8)
 }
 
 pub struct Gpu {
@@ -115,7 +115,7 @@ impl Gpu {
         // never keep a second copy of the model resident.
         self.finish_uploads()?;
         objc::rc::autoreleasepool(|| {
-            let converted = self.alloc(blocks * 160);
+            let converted = self.alloc(original.length() as usize);
             let command = self.queue.new_command_buffer();
             let encoder = command.new_compute_command_encoder();
             self.run(
@@ -146,9 +146,21 @@ impl Gpu {
         p: [usize; 4],
         grid: (usize, usize, usize),
     ) {
+        self.run_at(e, name, b, [0; N], p, grid);
+    }
+
+    fn run_at<const N: usize>(
+        &self,
+        e: &ComputeCommandEncoderRef,
+        name: &str,
+        b: &[&Buffer; N],
+        offsets: [u64; N],
+        p: [usize; 4],
+        grid: (usize, usize, usize),
+    ) {
         let (x, y, threads) = grid;
         e.set_compute_pipeline_state(&self.pipes[name]);
-        e.set_buffers(0, &b.map(|v| Some(v.as_ref())), &[0; N]);
+        e.set_buffers(0, &b.map(|v| Some(v.as_ref())), &offsets);
         let a = p.map(|v| v as u32);
         e.set_bytes(b.len() as u64, 16, a.as_ptr().cast());
         e.dispatch_thread_groups(
@@ -201,33 +213,36 @@ impl Gpu {
         n: usize,
         projections: &[(&Buffer, &Buffer, usize)],
     ) {
-        // Both tiles split K across eight SIMD groups. Pad only the last tile.
-        let (names, tokens) = if n <= 8 {
-            (["q4k_verify", "q4k_verify_prepared"], 8)
-        } else {
-            (["q4k_short", "q4k_short_prepared"], 16)
-        };
-        let name = names[self.prepared as usize];
-        let groups = n.div_ceil(tokens);
+        // The activations are tiled in groups of eight. Use the verification
+        // kernel for an odd tile, so a short suffix never costs 16 tokens.
+        let tail = if n % 16 <= 8 { n % 16 } else { 0 };
+        let body = n - tail;
+        let groups = body.div_ceil(16);
+        let short = ["q4k_short", "q4k_short_prepared"][self.prepared as usize];
+        let verify = ["q4k_verify", "q4k_verify_prepared"][self.prepared as usize];
         for &(weight, output, m) in projections {
             assert!(m.is_multiple_of(16));
-            if self.prepared && n == 128 && m >= 4096 {
-                self.run(
+            let buffers = [weight, &self.packed, output];
+            if body > 0 {
+                // Share weight tiles when six to eight SIMD groups can reuse them.
+                let (kernel, y, threads) = if self.prepared && groups >= 6 && m >= 4096 {
+                    ("q4k_shared", 1, groups * 32)
+                } else {
+                    (short, groups, 256)
+                };
+                self.run(e, kernel, &buffers, [k, m, body, 0], (m / 16, y, threads));
+            }
+            if tail > 0 {
+                // Both offsets start at the same token in FP16 input and FP32 output.
+                self.run_at(
                     e,
-                    "q4k_shared_128",
-                    &[weight, &self.packed, output],
-                    [k, m, n, 0],
+                    verify,
+                    &buffers,
+                    [0, (body * k * 2) as u64, (body * m * 4) as u64],
+                    [k, m, tail, 0],
                     (m / 16, 1, 256),
                 );
-                continue;
             }
-            self.run(
-                e,
-                name,
-                &[weight, &self.packed, output],
-                [k, m, n, 0],
-                (m / 16, groups, 256),
-            );
         }
     }
 
@@ -815,22 +830,50 @@ mod tests {
         }
         let prepared = gpu.prepare(&weights, K, M)?;
         gpu.finish_uploads()?;
-        assert_eq!(prepared.length(), (blocks * 160) as u64);
-        for n in [1, 2, 3, 7, 8, 9, 16, 17, 37, 128] {
-            let command = gpu.queue.new_command_buffer();
-            let encoder = command.new_compute_command_encoder();
-            // Pad the baseline to force the matrix kernel for one or two rows.
-            gpu.prepared = false;
-            gpu.mm(encoder, [&weights, &input, &expected], K, M, n.max(3));
-            gpu.prepared = true;
-            gpu.mm(encoder, [&prepared, &input, &actual], K, M, n);
-            encoder.end_encoding();
-            Gpu::finish(command)?;
-            let read = |buf: &Buffer| unsafe {
-                std::slice::from_raw_parts(buf.contents().cast::<f32>(), n * M)
-            };
-            for (i, (a, b)) in read(&actual).iter().zip(read(&expected)).enumerate() {
-                assert!(a.is_finite() && a == b, "N={n}, output {i}: {a} vs {b}");
+        assert_eq!(prepared.length(), weights.length());
+        // Use a full raw matrix as the reference. Each token is independent.
+        gpu.prepared = false;
+        let command = gpu.queue.new_command_buffer();
+        let encoder = command.new_compute_command_encoder();
+        gpu.mm(encoder, [&weights, &input, &expected], K, M, BATCH);
+        encoder.end_encoding();
+        Gpu::finish(command)?;
+        // The reference buffer is read-only after the command completes.
+        let expected =
+            unsafe { std::slice::from_raw_parts(expected.contents().cast::<f32>(), BATCH * M) };
+        for (is_prepared, matrix) in [(false, &weights), (true, &prepared)] {
+            gpu.prepared = is_prepared;
+            for n in [
+                1, 2, 3, 7, 8, 9, 16, 17, 24, 25, 37, 80, 81, 88, 89, 96, 97, 104, 105, 112, 113,
+                120, 121, 127, 128,
+            ] {
+                if !is_prepared && n <= 2 {
+                    // The compact vector kernel has a separate FP32 reference.
+                    continue;
+                }
+                // No command may access the shared result while the CPU writes it.
+                unsafe {
+                    std::slice::from_raw_parts_mut(actual.contents().cast::<f32>(), BATCH * M)
+                        .fill(f32::NAN);
+                }
+                let command = gpu.queue.new_command_buffer();
+                let encoder = command.new_compute_command_encoder();
+                gpu.mm(encoder, [matrix, &input, &actual], K, M, n);
+                encoder.end_encoding();
+                Gpu::finish(command)?;
+                let values = unsafe {
+                    std::slice::from_raw_parts(actual.contents().cast::<f32>(), BATCH * M)
+                };
+                for (i, (&a, &b)) in values[..n * M].iter().zip(expected).enumerate() {
+                    assert!(
+                        a.is_finite() && a.to_bits() == b.to_bits(),
+                        "prepared={is_prepared} N={n}, output {i}: {a} vs {b}"
+                    );
+                }
+                assert!(
+                    values[n * M..].iter().all(|x| x.is_nan()),
+                    "wrote past N={n}"
+                );
             }
         }
         Ok(())

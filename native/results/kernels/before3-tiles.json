@@ -1,0 +1,122 @@
+[
+  {
+    "uncached": 24,
+    "ttft_ms": 266.033709
+  },
+  {
+    "uncached": 32,
+    "ttft_ms": 269.866042
+  },
+  {
+    "uncached": 40,
+    "ttft_ms": 397.522625
+  },
+  {
+    "uncached": 72,
+    "ttft_ms": 652.256084
+  },
+  {
+    "uncached": 88,
+    "ttft_ms": 777.939416
+  },
+  {
+    "uncached": 91,
+    "ttft_ms": 778.295333
+  },
+  {
+    "uncached": 104,
+    "ttft_ms": 904.386625
+  },
+  {
+    "uncached": 112,
+    "ttft_ms": 915.459959
+  },
+  {
+    "uncached": 120,
+    "ttft_ms": 1036.480834
+  },
+  {
+    "uncached": 128,
+    "ttft_ms": 983.1225420000001
+  },
+  {
+    "uncached": 128,
+    "ttft_ms": 981.3759170000001
+  },
+  {
+    "uncached": 120,
+    "ttft_ms": 1030.5299590000002
+  },
+  {
+    "uncached": 112,
+    "ttft_ms": 903.492083
+  },
+  {
+    "uncached": 104,
+    "ttft_ms": 899.100875
+  },
+  {
+    "uncached": 91,
+    "ttft_ms": 774.009375
+  },
+  {
+    "uncached": 88,
+    "ttft_ms": 771.9405419999999
+  },
+  {
+    "uncached": 72,
+    "ttft_ms": 643.385542
+  },
+  {
+    "uncached": 40,
+    "ttft_ms": 392.131417
+  },
+  {
+    "uncached": 32,
+    "ttft_ms": 265.217125
+  },
+  {
+    "uncached": 24,
+    "ttft_ms": 263.849125
+  },
+  {
+    "uncached": 24,
+    "ttft_ms": 264.14375
+  },
+  {
+    "uncached": 32,
+    "ttft_ms": 265.986708
+  },
+  {
+    "uncached": 40,
+    "ttft_ms": 391.666375
+  },
+  {
+    "uncached": 72,
+    "ttft_ms": 642.0292079999999
+  },
+  {
+    "uncached": 88,
+    "ttft_ms": 771.0510409999999
+  },
+  {
+    "uncached": 91,
+    "ttft_ms": 770.361958
+  },
+  {
+    "uncached": 104,
+    "ttft_ms": 897.520917
+  },
+  {
+    "uncached": 112,
+    "ttft_ms": 899.650209
+  },
+  {
+    "uncached": 120,
+    "ttft_ms": 1024.863125
+  },
+  {
+    "uncached": 128,
+    "ttft_ms": 975.980083
+  }
+]

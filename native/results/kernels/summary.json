@@ -1,0 +1,113 @@
+{
+  "job_medians": {
+    "prefill_tok_s": {
+      "before": 136.8653024150462,
+      "after": 137.78334723322416,
+      "change": 0.6707651990524255
+    },
+    "decode_tok_s": {
+      "before": 38.877894858924655,
+      "after": 39.80167379575697,
+      "change": 2.3761032848728325
+    },
+    "ttft_ms": {
+      "before": 3474.395312,
+      "after": 3448.4489375000003,
+      "change": -0.7467882083073585
+    },
+    "seconds": {
+      "before": 6.7535,
+      "after": 6.771,
+      "change": 0.2591248982009242
+    }
+  },
+  "initial_metal_bytes": {
+    "before": 19936034816,
+    "after": 18120359936,
+    "change": -9.107502553831814
+  },
+  "ttft_ms": [
+    {
+      "tokens": 24,
+      "before": 257.796604,
+      "after": 207.4948335,
+      "change": -19.512192837109676
+    },
+    {
+      "tokens": 32,
+      "before": 265.6019165,
+      "after": 258.987083,
+      "change": -2.490506690300942
+    },
+    {
+      "tokens": 40,
+      "before": 391.89889600000004,
+      "after": 330.5795415,
+      "change": -15.646728053043567
+    },
+    {
+      "tokens": 72,
+      "before": 642.707375,
+      "after": 579.8950420000001,
+      "change": -9.773084212702532
+    },
+    {
+      "tokens": 88,
+      "before": 761.386833,
+      "after": 700.950979,
+      "change": -7.937601673760497
+    },
+    {
+      "tokens": 91,
+      "before": 753.940979,
+      "after": 722.4390415,
+      "change": -4.178302861555949
+    },
+    {
+      "tokens": 104,
+      "before": 878.309146,
+      "after": 795.3943125,
+      "change": -9.440278958452296
+    },
+    {
+      "tokens": 112,
+      "before": 880.9136875,
+      "after": 845.6711875,
+      "change": -4.000675718868319
+    },
+    {
+      "tokens": 120,
+      "before": 1027.6965420000001,
+      "after": 915.6481045,
+      "change": -10.902871900487533
+    },
+    {
+      "tokens": 128,
+      "before": 971.8952705,
+      "after": 948.1853755,
+      "change": -2.43955246204689
+    }
+  ],
+  "token_checks": [
+    {
+      "pair": 1,
+      "identical_ids": 855,
+      "sha256_space_separated_ids": "29cebb182714da7438f6c29d8227292a22c36235545cf566290a55571b456f21"
+    },
+    {
+      "pair": 2,
+      "identical_ids": 503,
+      "sha256_space_separated_ids": "08f511fec15312c6ed4395c044a03de7023697a17e05144ef2d9ce613ce5aceb"
+    },
+    {
+      "pair": 3,
+      "identical_ids": 503,
+      "sha256_space_separated_ids": "08f511fec15312c6ed4395c044a03de7023697a17e05144ef2d9ce613ce5aceb"
+    },
+    {
+      "pair": 4,
+      "identical_ids": 471,
+      "sha256_space_separated_ids": "d5fb21d3be6b1c4f36a1a8c67836de1457af572561c478f6538271f5001d27c2"
+    }
+  ]
+}

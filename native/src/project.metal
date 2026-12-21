@@ -20,10 +20,43 @@ kernel void q4k_pack(device const float *input [[buffer(0)]],
     packed[group.y * 2 * p.x + tile * 64 + tid % 64] = result;
 }
 
-// Optional load-time conversion. Eight rows share a 1280-byte tile. The
-// first 256 bytes hold the same FP16 (scale, -minimum) pairs as project_q4k.
-// Four 256-byte planes follow, one per pair of packed 32-weight groups.
-// Each original 144-byte block therefore uses 160 bytes in GPU memory.
+// Reorder eight rows into one tile without expanding the GGUF blocks.
+// Each row has a 16-byte header, then each of four 256-byte planes holds
+// one pair of 32-weight groups from all eight rows.
+constant uint q4k_header_bytes = 8 * 16;
+constant uint q4k_tile_bytes = q4k_header_bytes + 4 * 256;
+
+// Decode one scale/minimum pair from an original GGUF header.
+inline uint2 q4k_scale_codes(uint4 header, uint group) {
+    const uint shift = (group % 4) * 8;
+    const uint2 hi = header.yz >> shift;
+    const uint lo = header.w >> shift;
+    return group < 4 ? hi & 63
+        : ((uint2(lo, lo >> 4) & 15) | ((hi >> 2) & 48));
+}
+
+// Each prepared word stores two scales and two minima in its low six
+// bits per byte. The three words also carry two bits each of pair 3.
+inline uint q4k_pair(uint4 header, uint pair) {
+    if (pair == 3) {
+        return ((header.y >> 6) & 0x03030303u)
+             | ((header.z >> 4) & 0x0c0c0c0cu)
+             | ((header.w >> 2) & 0x30303030u);
+    }
+    return header[pair + 1];
+}
+
+inline half2 q4k_unpack_scale(uint base, uint codes, uint h) {
+    const ushort2 sm = as_type<ushort2>(codes >> (8 * h)) & 63;
+    return as_type<half2>(base) * half2(sm.x, -half(sm.y));
+}
+
+inline half2 q4k_unpack_pair(uint codes, uint z, uint h) {
+    const uint bits = (codes >> (8 * (z % 2) + 4 * h)) & 0x000f000fu;
+    // FP16 has unit spacing at 1024 (bit pattern 0x6400).
+    return as_type<half2>(bits | 0x64006400u) - half(1024);
+}
+
 kernel void q4k_prepare(device const uint4 *src [[buffer(0)]],
                         device uint4 *dst [[buffer(1)]],
                         constant uint4 &p [[buffer(2)]],
@@ -31,24 +64,22 @@ kernel void q4k_prepare(device const uint4 *src [[buffer(0)]],
     const uint blocks = p.x / 256;
     if (index >= p.y * blocks) return;
     const uint row = index / blocks;
-    const uint tile = (row / 8 * blocks + index % blocks) * 80;
+    const uint tile = (row / 8 * blocks + index % blocks) * (q4k_tile_bytes / 16);
     const uint lane = row % 8;
     const uint4 header = src[index * 9];
-    const half2 base = as_type<half2>(header.x);
-    uint4 lower, upper;
+    uint4 scales;
     #pragma unroll
     for (uint j = 0; j < 4; ++j) {
-        const uint2 hi = header.yz >> (8 * j);
-        const uint lo = header.w >> (8 * j);
-        const uint2 first = hi & 63;
-        const uint2 last = ((uint2(lo, lo >> 4) & 15) | ((hi >> 2) & 48));
-        lower[j] = as_type<uint>(base * half2(first.x, -half(first.y)));
-        upper[j] = as_type<uint>(base * half2(last.x, -half(last.y)));
-        dst[tile + 16 + 16*j + 2*lane] = src[index * 9 + 1 + 2*j];
-        dst[tile + 17 + 16*j + 2*lane] = src[index * 9 + 2 + 2*j];
+        const uint2 lo = q4k_scale_codes(header, 2 * j);
+        const uint2 hi = q4k_scale_codes(header, 2 * j + 1);
+        scales[j] = lo.x | (hi.x << 8) | (lo.y << 16) | (hi.y << 24);
+        dst[tile + 8 + 16*j + 2*lane] = src[index * 9 + 1 + 2*j];
+        dst[tile + 9 + 16*j + 2*lane] = src[index * 9 + 2 + 2*j];
     }
-    dst[tile + lane] = lower;
-    dst[tile + 8 + lane] = upper;
+    dst[tile + lane] = uint4(header.x,
+        scales.x | ((scales.w & 0x03030303u) << 6),
+        scales.y | ((scales.w & 0x0c0c0c0cu) << 4),
+        scales.z | ((scales.w & 0x30303030u) << 2));
 }
 
 // Each SIMD group owns Rows x Tokens fragments of 8 x 8. Narrow batches
@@ -73,24 +104,23 @@ inline void project_q4k(device const uchar *weights,
             sums[r][j] = make_filled_simdgroup_matrix<float, 8, 8>(0);
     }
     for (uint block = sg; block < p.x / 256; block += Splits) {
-        uint4 header[Rows], upper[Rows];
+        uint4 header[Rows];
         device const uchar *codes_base[Rows];
         #pragma unroll
         for (uint r = 0; r < Rows; ++r) {
             const uint i = row + 8*r;
             if (Prepared) {
-                const uint tile = (i / 8 * (p.x / 256) + block) * 1280;
+                const uint tile = (i / 8 * (p.x / 256) + block) * q4k_tile_bytes;
                 device const uint4 *meta = reinterpret_cast<device const uint4 *>(weights + tile);
                 header[r] = meta[i % 8];
-                upper[r] = meta[8 + i % 8];
-                codes_base[r] = weights + tile + 256 + (i % 8) * 32;
+                codes_base[r] = weights + tile + q4k_header_bytes + (i % 8) * 32;
             } else {
                 device const uchar *w = weights + i * stride + block * 144;
                 header[r] = *reinterpret_cast<device const uint4 *>(w);
                 codes_base[r] = w + 16;
             }
         }
-        #pragma unroll
+        #pragma clang loop unroll_count((Tokens == 2 && Prepared) ? 2 : 4)
         for (uint pair = 0; pair < 4; ++pair) {
             uint2 codes[Rows];
             #pragma unroll
@@ -112,16 +142,9 @@ inline void project_q4k(device const uchar *weights,
                 #pragma unroll
                 for (uint r = 0; r < Rows; ++r) {
                     if (Prepared) {
-                        const uint4 meta = pair < 2 ? header[r] : upper[r];
-                        scales[r] = as_type<half2>(meta[(pair % 2) * 2 + h]);
+                        scales[r] = q4k_unpack_scale(header[r].x, q4k_pair(header[r], pair), h);
                     } else {
-                        // First four scale/min pairs occupy six low bits each.
-                        // The last four combine their high bits with a nibble.
-                        const uint shift = ((pair % 2) * 2 + h) * 8;
-                        const uint2 hi = header[r].yz >> shift;
-                        const uint lo = header[r].w >> shift;
-                        const uint2 sm = pair < 2 ? hi & 63
-                            : ((uint2(lo, lo >> 4) & 15) | ((hi >> 2) & 48));
+                        const uint2 sm = q4k_scale_codes(header[r], pair * 2 + h);
                         scales[r] = as_type<half2>(header[r].x) * half2(sm.x, -half(sm.y));
                     }
                 }
@@ -135,9 +158,7 @@ inline void project_q4k(device const uchar *weights,
                     }
                     #pragma unroll
                     for (uint r = 0; r < Rows; ++r) {
-                        const ushort2 bits = (as_type<ushort2>(codes[r][z/2]) >> (8*(z%2) + 4*h)) & 15;
-                        // FP16 has unit spacing at 1024 (bit pattern 0x6400).
-                        const half2 q = as_type<half2>(bits | ushort(0x6400)) - half(1024);
+                        const half2 q = q4k_unpack_pair(codes[r][z / 2], z, h);
                         const half2 v = fma(q, half2(scales[r].x), half2(scales[r].y));
                         simdgroup_half8x8 a;
                         a.thread_elements()[0] = v.x;
@@ -199,22 +220,27 @@ Q4K_PROJECT(q4k_short_prepared, 2, 2, 8, true)
 // Keep the former 32-row tile as a baseline for native/quant-test.
 Q4K_PROJECT(q4k_prefill, 4, 2, 1, false)
 
-// Share a 16 x 256 weight tile between eight SIMD groups on full prefill batches.
-kernel void q4k_shared_128(device const uchar *weights [[buffer(0)]],
-                      device const half4 *input [[buffer(1)]],
-                      device float *out [[buffer(2)]],
-                      constant uint4 &p [[buffer(3)]],
-                      uint2 group [[threadgroup_position_in_grid]],
-                      uint lane [[thread_index_in_simdgroup]],
-                      uint sg [[simdgroup_index_in_threadgroup]]) {
+// One SIMD group per 16 tokens. Six, seven or eight groups
+// collectively decode all eight (row fragment, weight plane) pairs.
+kernel void q4k_shared(device const uchar *weights [[buffer(0)]],
+                       device const half4 *input [[buffer(1)]],
+                       device float *out [[buffer(2)]],
+                       constant uint4 &p [[buffer(3)]],
+                       uint group [[threadgroup_position_in_grid]],
+                       uint lane [[thread_index_in_simdgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]],
+                       uint groups [[simdgroups_per_threadgroup]]) {
     const uint m = (lane / 16) * 4 + ((lane / 2) & 3);
     const uint t = ((lane / 8) & 1) * 4 + (lane & 1) * 2;
-    const uint row_tile = group.x * 2;
-    const uint token_tile = group.y * 16 + sg * 2;
+    const uint row_tile = group * 2;
+    const uint token_tile = sg * 2;
     const uint blocks = p.x / 256;
 
     // [32-column group][8-column fragment][8-row fragment][matrix lane]
-    threadgroup half2 tile[8][4][2][32];
+    // Alternate the two tiles between blocks. A single barrier publishes
+    // the current tile and protects the previous tile before reuse.
+    threadgroup half2 tile[2][8][4][2][32];
+    uint slot = 0;
     // Keep the short kernel's eight partitions and FP32 addition order
     // even though each SIMD group now handles all of K for its token slice.
     float2 partial[2][2] = {};
@@ -229,21 +255,22 @@ kernel void q4k_shared_128(device const uchar *weights [[buffer(0)]],
         }
 
         for (uint block = part; block < blocks; block += 8) {
-            // Each SIMD group loads one 32-column slice for both row fragments.
-            const uint pair = sg / 2;
-            const uint h = sg % 2;
-            #pragma unroll
-            for (uint r = 0; r < 2; ++r) {
-                device const uchar *w = weights + ((row_tile + r) * blocks + block) * 1280;
-                device const uint *meta = reinterpret_cast<device const uint *>(w);
-                const half2 scale = as_type<half2>(meta[(sg / 4 * 8 + m) * 4 + sg % 4]);
+            for (uint i = sg; i < 8; i += groups) {
+                const uint r = i / 4;
+                const uint pair = i % 4;
+                device const uchar *w = weights + ((row_tile + r) * blocks + block) * q4k_tile_bytes;
+                const uint4 header = reinterpret_cast<device const uint4 *>(w)[m];
+                const uint sm = q4k_pair(header, pair);
                 const uint2 codes = *reinterpret_cast<device const uint2 *>(
-                    w + 256 + pair * 256 + m * 32 + t * 4);
+                    w + q4k_header_bytes + pair * 256 + m * 32 + t * 4);
                 #pragma unroll
-                for (uint z = 0; z < 4; ++z) {
-                    const ushort2 bits = (as_type<ushort2>(codes[z / 2]) >> (8 * (z % 2) + 4 * h)) & 15;
-                    const half2 q = as_type<half2>(bits | ushort(0x6400)) - half(1024);
-                    tile[sg][z][r][lane] = fma(q, half2(scale.x), half2(scale.y));
+                for (uint h = 0; h < 2; ++h) {
+                    const half2 scale = q4k_unpack_scale(header.x, sm, h);
+                    #pragma unroll
+                    for (uint z = 0; z < 4; ++z) {
+                        const half2 q = q4k_unpack_pair(codes[z / 2], z, h);
+                        tile[slot][2 * pair + h][z][r][lane] = fma(q, half2(scale.x), half2(scale.y));
+                    }
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -268,7 +295,7 @@ kernel void q4k_shared_128(device const uchar *weights [[buffer(0)]],
                     }
                     #pragma unroll
                     for (uint r = 0; r < 2; ++r) {
-                        const half2 v = tile[k][z][r][lane];
+                        const half2 v = tile[slot][k][z][r][lane];
                         simdgroup_half8x8 a;
                         a.thread_elements()[0] = v.x;
                         a.thread_elements()[1] = v.y;
@@ -278,7 +305,7 @@ kernel void q4k_shared_128(device const uchar *weights [[buffer(0)]],
                     }
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            slot ^= 1;
         }
 
         #pragma unroll

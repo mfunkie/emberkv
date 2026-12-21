@@ -39,7 +39,41 @@ def extra_jobs():
     )
 
 
-def suite(name, extended=False):
+def tile_sweep(client, url, model):
+    """Time one-token replies with exact suffix lengths on a warm native server."""
+
+    def request(prefix, count):
+        response = client.post(
+            url + "/chat/completions",
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": prefix + " a" * count}],
+                "max_tokens": 1,
+                "temperature": 0,
+                "reasoning_effort": "low",
+            },
+        )
+        usage = response.raise_for_status().json()["usage"]
+        cached = usage["prompt_tokens_details"]["cached_tokens"]
+        assert usage["completion_tokens"] == 1
+        return usage["prompt_tokens"] - cached, usage["timings"]["ttft_ms"]
+
+    # Alternate the first word so only the template can match the previous
+    # request. Calibrate both lengths to account for template tokens.
+    prefixes = ("red", "blue")
+    overhead = {word: request(word, 0)[0] for word in prefixes}
+    lengths = (24, 32, 40, 72, 88, 91, 104, 112, 120, 128)
+    rows = []
+    for repeat in range(3):
+        for length in (reversed(lengths) if repeat == 1 else lengths):
+            word = prefixes[len(rows) % 2]
+            n, ms = request(word, length - overhead[word])
+            assert n == length, (n, length)
+            rows.append({"uncached": n, "ttft_ms": ms})
+    return rows
+
+
+def suite(name, extended=False, tiles=False):
     for port in [8765, 8766]:
         with socket.socket() as s:
             if s.connect_ex(("127.0.0.1", port)) == 0:
@@ -165,6 +199,11 @@ def suite(name, extended=False):
                     statistics.median(x[metric] for x in results[1:4]),
                     flush=True,
                 )
+            if tiles:
+                rows = tile_sweep(c, url, model)
+                Path(f"target/{name}-tiles.json").write_text(
+                    json.dumps(rows, indent=2) + "\n"
+                )
         finally:
             server.terminate()
             try:
@@ -181,7 +220,13 @@ if __name__ == "__main__":
     parser.add_argument(
         "--extended", action="store_true", help="append code and inventory requests"
     )
+    parser.add_argument(
+        "--tiles", action="store_true", help="measure native prefill at ten batch sizes"
+    )
     parser.add_argument("profiles", nargs="+")
     args = parser.parse_args()
+    tile_profiles = {"prepared", "prepared-before", "native", "before"}
+    if args.tiles and not set(args.profiles) <= tile_profiles:
+        parser.error("--tiles requires a native KV profile")
     for name in args.profiles:
-        suite(name, args.extended)
+        suite(name, args.extended, args.tiles)

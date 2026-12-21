@@ -1,0 +1,142 @@
+[
+  {
+    "tokens": 8,
+    "columns": 6656,
+    "rows": 19968,
+    "after_ms": 0.33791,
+    "before_ms": 0.34452
+  },
+  {
+    "tokens": 8,
+    "columns": 19968,
+    "rows": 6656,
+    "after_ms": 0.3409,
+    "before_ms": 0.35161
+  },
+  {
+    "tokens": 8,
+    "columns": 6656,
+    "rows": 4096,
+    "after_ms": 0.07569,
+    "before_ms": 0.08243
+  },
+  {
+    "tokens": 8,
+    "columns": 4096,
+    "rows": 6656,
+    "before_ms": 0.08108,
+    "after_ms": 0.07458
+  },
+  {
+    "tokens": 16,
+    "columns": 6656,
+    "rows": 19968,
+    "before_ms": 0.62786,
+    "after_ms": 0.62242
+  },
+  {
+    "tokens": 16,
+    "columns": 19968,
+    "rows": 6656,
+    "after_ms": 0.62619,
+    "before_ms": 0.6316
+  },
+  {
+    "tokens": 16,
+    "columns": 6656,
+    "rows": 4096,
+    "before_ms": 0.1453,
+    "after_ms": 0.1429
+  },
+  {
+    "tokens": 16,
+    "columns": 4096,
+    "rows": 6656,
+    "after_ms": 0.14068,
+    "before_ms": 0.143
+  },
+  {
+    "tokens": 91,
+    "columns": 6656,
+    "rows": 19968,
+    "before_ms": 3.63967,
+    "after_ms": 3.50317
+  },
+  {
+    "tokens": 91,
+    "columns": 19968,
+    "rows": 6656,
+    "after_ms": 3.56412,
+    "before_ms": 3.63713
+  },
+  {
+    "tokens": 91,
+    "columns": 6656,
+    "rows": 4096,
+    "before_ms": 0.76363,
+    "after_ms": 0.75296
+  },
+  {
+    "tokens": 91,
+    "columns": 4096,
+    "rows": 6656,
+    "after_ms": 0.73804,
+    "before_ms": 0.76446
+  },
+  {
+    "tokens": 112,
+    "columns": 6656,
+    "rows": 19968,
+    "after_ms": 4.14487,
+    "before_ms": 4.24304
+  },
+  {
+    "tokens": 112,
+    "columns": 19968,
+    "rows": 6656,
+    "before_ms": 4.243,
+    "after_ms": 4.25362
+  },
+  {
+    "tokens": 112,
+    "columns": 6656,
+    "rows": 4096,
+    "after_ms": 0.88738,
+    "before_ms": 0.88771
+  },
+  {
+    "tokens": 112,
+    "columns": 4096,
+    "rows": 6656,
+    "after_ms": 0.86204,
+    "before_ms": 0.8881
+  },
+  {
+    "tokens": 128,
+    "columns": 6656,
+    "rows": 19968,
+    "after_ms": 4.65992,
+    "before_ms": 4.6605
+  },
+  {
+    "tokens": 128,
+    "columns": 19968,
+    "rows": 6656,
+    "after_ms": 4.713,
+    "before_ms": 4.71363
+  },
+  {
+    "tokens": 128,
+    "columns": 6656,
+    "rows": 4096,
+    "after_ms": 0.9879,
+    "before_ms": 0.99023
+  },
+  {
+    "tokens": 128,
+    "columns": 4096,
+    "rows": 6656,
+    "before_ms": 0.97304,
+    "after_ms": 0.97215
+  }
+]
