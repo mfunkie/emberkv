@@ -344,6 +344,8 @@ fn normalize_message(message: &Value, pending: &mut HashMap<String, String>) -> 
             calls.push(json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}}));
         }
     }
+    // Clients can mark a text part whose end is worth a snapshot.
+    let mut marked = None;
     let content = match message.get("content") {
         Some(Value::String(content)) => content.clone(),
         Some(Value::Array(parts)) => {
@@ -358,6 +360,9 @@ fn normalize_message(message: &Value, pending: &mut HashMap<String, String>) -> 
                         .as_str()
                         .ok_or_else(|| anyhow!("Each text part must have a text string"))?,
                 );
+                if part["cache_control"].is_object() {
+                    marked = Some(content.len());
+                }
             }
             content
         }
@@ -365,6 +370,9 @@ fn normalize_message(message: &Value, pending: &mut HashMap<String, String>) -> 
         _ => bail!("Each message must have plain text content"),
     };
     let mut normalized = json!({"role": role, "content": content});
+    if let Some(end) = marked.filter(|_| role == "user") {
+        normalized["cache_prefix"] = json!(content[..end]);
+    }
     if !calls.is_empty() {
         normalized["tool_calls"] = Value::Array(calls);
     }
@@ -547,6 +555,20 @@ mod tests {
         let mut mismatch = body;
         mismatch["messages"][2]["tool_call_id"] = json!("unknown");
         assert!(Completion::parse(mismatch, 8192).is_err());
+    }
+
+    #[test]
+    fn cache_control_marks_a_prefix_of_the_message() {
+        let request = Completion::parse(
+            json!({"messages":[{"role":"user","content":[
+                {"type":"text","text":"Rules. ","cache_control":{"type":"ephemeral"}},
+                {"type":"text","text":"Hi"}
+            ]}]}),
+            8192,
+        )
+        .unwrap();
+        assert_eq!(request.messages[0]["content"], "Rules. Hi");
+        assert_eq!(request.messages[0]["cache_prefix"], "Rules. ");
     }
 
     #[test]

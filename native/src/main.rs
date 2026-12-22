@@ -292,22 +292,27 @@ impl Engine {
         let store = self.store.clone();
         let mut checkpoint = cache::Checkpoint::default();
         if let Some(store) = &store {
-            if tools.as_array().is_some_and(|v| !v.is_empty()) {
-                if let Some((system, _)) = text.split_once("<|start|>user") {
-                    let prefix = self
-                        .tokenizer
-                        .encode(system, false)
-                        .map_err(|e| anyhow!(e))?;
-                    let cut = prefix.len();
-                    if cut >= (cached + 128).max(256)
-                        && cut < n
-                        && cache::can_share(cut, self.reuse_floor)
-                        && ids.starts_with(prefix.get_ids())
-                    {
-                        checkpoint =
-                            cache::Checkpoint::new(store, &ids[..cut], cache::Kind::Shared);
-                        self.saved = cut;
-                    }
+            let system = text
+                .split_once("<|start|>user")
+                .filter(|_| tools.as_array().is_some_and(|v| !v.is_empty()))
+                .map(|(system, _)| system);
+            let marked = prompt::marked_prefix(&text, messages, tools)?;
+            let mut held = cached;
+            for prefix in [system, marked].into_iter().flatten() {
+                let prefix = self
+                    .tokenizer
+                    .encode(prefix, false)
+                    .map_err(|e| anyhow!(e))?;
+                // The last tokens can merge with the text that follows them.
+                let cut = matching(prefix.get_ids(), ids);
+                if cut + 4 >= prefix.len()
+                    && cut >= (held + 128).max(256)
+                    && cut < n
+                    && cache::can_share(cut, self.reuse_floor)
+                {
+                    checkpoint.add(store, &ids[..cut], cache::Kind::Shared);
+                    held = cut;
+                    self.saved = cut;
                 }
             }
         }

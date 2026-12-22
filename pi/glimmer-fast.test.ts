@@ -29,7 +29,10 @@ test("projects share the system prompt and name the folder in the first message"
   const b = send(request("/code/b c"));
   assert.equal(a.messages[0].content, "Be concise.");
   assert.deepEqual(a.messages[0], b.messages[0]);
-  assert.equal(b.messages[1].content, "Current working directory: /code/b c\n\nWhat is this?");
+  assert.deepEqual(b.messages[1].content, [
+    { type: "text", text: "Current working directory: /code/b c\n\n", cache_control: { type: "ephemeral" } },
+    { type: "text", text: "What is this?" },
+  ]);
   assert.deepEqual(a.messages.slice(2), request("/code/a").messages.slice(2));
 });
 
@@ -38,7 +41,7 @@ test("handles text parts and does not change Pi's own messages", () => {
   const before = structuredClone(payload);
   const sent = send(payload);
   assert.deepEqual(sent.messages[1].content, [
-    { type: "text", text: "Current working directory: /code/a\n\n" },
+    { type: "text", text: "Current working directory: /code/a\n\n", cache_control: { type: "ephemeral" } },
     { type: "text", text: "Hi" },
     { type: "text", text: "there" },
   ]);
@@ -51,7 +54,19 @@ test("moves only the line that Pi wrote and keeps text around it", () => {
     "Example:\nCurrent working directory: /old\nEnd.\nCurrent working directory: /code/a\n\nMore rules.";
   const sent = send(payload);
   assert.equal(sent.messages[0].content, "Example:\nCurrent working directory: /old\nEnd.\n\nMore rules.");
-  assert.match(sent.messages[1].content, /^Current working directory: \/code\/a\n\n/);
+  assert.match(sent.messages[1].content[0].text, /^Current working directory: \/code\/a\n\n/);
+});
+
+test("moves project instructions with the folder and keeps skills shared", () => {
+  const block =
+    "<project_context>\n\nProject-specific instructions and guidelines:\n\n" +
+    '<project_instructions path="/code/a/AGENTS.md">\nUse just. See </project_context>.\n</project_instructions>\n\n</project_context>';
+  const payload = request("/code/a");
+  payload.messages[0].content =
+    `Be concise.\n\n${block}\n\n\nThe following skills help.\nCurrent working directory: /code/a`;
+  const sent = send(payload);
+  assert.equal(sent.messages[0].content, "Be concise.\n\nThe following skills help.");
+  assert.equal(sent.messages[1].content[0].text, `${block}\n\nCurrent working directory: /code/a\n\n`);
 });
 
 test("also applies without tools", () => {

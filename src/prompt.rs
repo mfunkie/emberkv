@@ -50,6 +50,28 @@ pub fn redate(text: &str, date: &str) -> Option<String> {
     (old != date).then(|| format!("{head}\n\nCurrent date: {date}.{tail}"))
 }
 
+/// The start of a rendered prompt up to the last cache mark of the client.
+/// Only the native engine saves snapshots there.
+#[allow(dead_code)]
+pub fn marked_prefix<'a>(
+    text: &'a str,
+    messages: &Value,
+    tools: &Value,
+) -> Result<Option<&'a str>> {
+    let messages = messages.as_array().context("Expected a message array")?;
+    let Some(at) = messages.iter().rposition(|m| m["cache_prefix"].is_string()) else {
+        return Ok(None);
+    };
+    // Let the template escape and place the shortened message.
+    let mut start = messages[..=at].to_vec();
+    start[at]["content"] = start[at]["cache_prefix"].clone();
+    let start = render_tools(&Value::Array(start), tools)?;
+    Ok(start
+        .strip_suffix("<|eot|><|start|>assistant")
+        .filter(|prefix| text.starts_with(prefix))
+        .map(|prefix| &text[..prefix.len()]))
+}
+
 pub fn render(messages: &Value) -> Result<String> {
     render_tools(messages, &Value::Null)
 }
@@ -408,4 +430,24 @@ fn moves_a_system_prompt_to_another_day() {
     assert_eq!(redate(&moved, &today()).unwrap(), text);
     assert!(redate(&text, &today()).is_none());
     assert!(redate("no date", "2031-05-06").is_none());
+}
+
+#[test]
+fn a_cache_mark_selects_the_start_of_the_prompt() {
+    let messages = json!([
+        {"role":"system","content":"Be brief."},
+        {"role":"user","content":"Rules: <|x|>\n\nHi","cache_prefix":"Rules: <|x|>\n\n"},
+        {"role":"assistant","content":"Hello"},
+        {"role":"user","content":"Bye"}
+    ]);
+    let text = render_tools(&messages, &read_tool()).unwrap();
+    let prefix = marked_prefix(&text, &messages, &read_tool())
+        .unwrap()
+        .unwrap();
+    assert!(prefix.ends_with("<|start|>user<|message|>Rules: < |x|>\n\n"));
+    assert!(text.starts_with(prefix));
+    let plain = json!([{"role":"user","content":"Hi"}]);
+    assert!(marked_prefix(&text, &plain, &read_tool())
+        .unwrap()
+        .is_none());
 }

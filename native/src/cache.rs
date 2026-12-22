@@ -48,7 +48,7 @@ impl Kind {
 
     fn retain(self) -> usize {
         match self {
-            Self::Shared => 6,
+            Self::Shared => 8,
             Self::Chat => 4,
         }
     }
@@ -123,40 +123,38 @@ pub struct Store {
     has_draft: bool,
 }
 
-/// A one-shot write of an immutable, already evaluated prompt prefix.
+/// One-shot writes of immutable, already evaluated prompt prefixes.
 #[derive(Default)]
 pub struct Checkpoint<'a> {
-    pending: Option<(&'a Store, &'a [u32], Kind)>,
+    pending: Vec<(&'a Store, &'a [u32], Kind)>,
     pub elapsed_ms: f64,
 }
 
 impl<'a> Checkpoint<'a> {
-    pub fn new(store: &'a Store, ids: &'a [u32], kind: Kind) -> Self {
-        Self {
-            pending: Some((store, ids, kind)),
-            elapsed_ms: 0.,
-        }
+    /// Adds a prefix. Each one must be longer than the one before it.
+    pub fn add(&mut self, store: &'a Store, ids: &'a [u32], kind: Kind) {
+        self.pending.push((store, ids, kind));
     }
 
     pub fn flush(&mut self, model: &Model, committed: usize, end: usize) {
-        let Some((store, ids, kind)) = self.pending else {
-            return;
-        };
-        if ids.len() > committed {
-            return;
+        let ready = self
+            .pending
+            .iter()
+            .take_while(|(_, ids, _)| ids.len() <= committed)
+            .count();
+        for (store, ids, kind) in self.pending.drain(..ready) {
+            // The GPU may read the same prefix. Its only KV writes are in
+            // [committed, end). Reject any overlap, including after a ring wrap.
+            if !prefix_intact(ids.len(), committed, end) {
+                eprintln!("Skipped expired KV checkpoint");
+                continue;
+            }
+            let start = std::time::Instant::now();
+            if let Err(err) = store.save(model, ids, kind) {
+                eprintln!("Cache write failed: {err}");
+            }
+            self.elapsed_ms += start.elapsed().as_secs_f64() * 1000.;
         }
-        self.pending = None;
-        // The GPU may read the same prefix. Its only KV writes are in
-        // [committed, end). Reject any overlap, including after a ring wrap.
-        if !prefix_intact(ids.len(), committed, end) {
-            eprintln!("Skipped expired KV checkpoint");
-            return;
-        }
-        let start = std::time::Instant::now();
-        if let Err(err) = store.save(model, ids, kind) {
-            eprintln!("Cache write failed: {err}");
-        }
-        self.elapsed_ms = start.elapsed().as_secs_f64() * 1000.;
     }
 }
 
@@ -320,6 +318,7 @@ impl Store {
                         }
                     }
                     touch(&entry.path);
+                    self.touch_beginnings(ids)?;
                     let whole = entry.kind.rows(entry.count) == entry.count;
                     return Ok(Restored {
                         tokens: covered,
@@ -379,7 +378,18 @@ impl Store {
                 return Err(err.error).context("Publish native KV cache");
             }
         }
+        self.touch_beginnings(ids)?;
         self.prune(ids, kind)
+    }
+
+    /// A snapshot is in use while something that extends it is. The shortest
+    /// one ends up as the last used, because it helps the most projects.
+    fn touch_beginnings(&self, ids: &[u32]) -> Result<()> {
+        let mut entries = self.entries()?;
+        entries.retain(|entry| entry.kind == Kind::Shared && entry.holds(ids));
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.count));
+        entries.iter().for_each(|entry| touch(&entry.path));
+        Ok(())
     }
 
     fn prune(&self, ids: &[u32], kind: Kind) -> Result<()> {
@@ -669,9 +679,10 @@ mod tests {
         }
         let mut batch = model.eval(&ids[START..], START, 1)?;
         assert_eq!(batch, [token.unwrap()]);
-        let mut checkpoint = Checkpoint::new(&store, &ids, Kind::Chat);
+        let mut checkpoint = Checkpoint::default();
+        checkpoint.add(&store, &ids, Kind::Chat);
         model.verify_draft(&mut batch, END, 7, true, &mut checkpoint)?;
-        assert!(checkpoint.pending.is_none());
+        assert!(checkpoint.pending.is_empty());
         let mut a = File::open(reference)?;
         let mut b = File::open(path)?;
         let mut left = vec![0; 65536];
@@ -854,6 +865,22 @@ mod tests {
             chats.iter().map(|ids| kept(ids)).collect::<Vec<_>>(),
             [false, false, true, true, true, true]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn using_a_project_keeps_the_system_prompt_it_extends() -> Result<()> {
+        let (_work, store) = test_store()?;
+        let system = add(&store, 0, 300, Kind::Shared, 5000)?;
+        for i in 1..=2 * Kind::Shared.retain() as u32 {
+            let project: Vec<u32> = (0..300).chain(1000 * i..1000 * i + 200).collect();
+            store.publish(&project, Kind::Shared, [])?;
+        }
+        let entries = store.entries()?;
+        assert_eq!(entries.len(), Kind::Shared.retain());
+        assert!(entries.iter().any(|entry| entry.holds(&system)));
+        // The shortest one is the most useful to prepare for the next day.
+        assert_eq!(store.last_shared(Duration::from_secs(60))?.unwrap(), system);
         Ok(())
     }
 

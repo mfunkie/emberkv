@@ -48,7 +48,7 @@ The large context limit sets a capacity. The benchmark did not fill one million 
 
 The server keeps the first target prediction for the last successful prompt in memory. An exact repeat can reuse that prediction if the model still has the required cache rows. A change to the prompt, even at the last token, requires a new prediction. The server still generates the rest of the response.
 
-The server can also save the system prompt and tool definitions automatically. A hit requires identical tokens from position zero. A system prompt of up to 3,072 tokens can also be reused up to its first difference. When the date changes, the server prepares the last system prompt again after 10 idle minutes. A private subdirectory under `cache/` holds up to six shared prefixes and four chats per configuration. The files contain unencrypted tokens and model state. Use only trusted local files. Set `KV_DIR` to a private directory for isolation. Stop the server before you delete a cache. Native and llama.cpp state files have different formats.
+The server can also save the system prompt and tool definitions automatically. A hit requires identical tokens from position zero. A system prompt of up to 3,072 tokens can also be reused up to its first difference. When the date changes, the server prepares the last system prompt again after 10 idle minutes. A private subdirectory under `cache/` holds up to eight shared prefixes and four chats per configuration. The files contain unencrypted tokens and model state. Use only trusted local files. Set `KV_DIR` to a private directory for isolation. Stop the server before you delete a cache. Native and llama.cpp state files have different formats.
 
 ## Implementation
 

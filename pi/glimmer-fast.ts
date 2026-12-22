@@ -1,24 +1,45 @@
 const FOLDER = "\nCurrent working directory: ";
+const CONTEXT = ["\n\n<project_context>\n\n", "\n</project_context>\n"];
 
-// Pi ends its system prompt with the project folder, and the tool definitions
-// follow it. The engine can only reuse a prompt up to its first difference, so
-// name the folder in the first user message. Projects then share the rest.
-function moveFolder(payload) {
+// Splits Pi's system prompt into the text that all projects share and the
+// text about this project: its instruction files and its folder.
+function splitSystem(text) {
+  const start = text.lastIndexOf(FOLDER);
+  if (start < 0) return;
+  const newline = text.indexOf("\n", start + 1);
+  const end = newline < 0 ? text.length : newline;
+  let project = text.slice(start + 1, end) + "\n\n";
+  let head = text.slice(0, start);
+  const open = head.indexOf(CONTEXT[0]);
+  const close = head.lastIndexOf(CONTEXT[1]);
+  if (open >= 0 && close > open) {
+    const after = close + CONTEXT[1].length;
+    project = head.slice(open, after).trim() + "\n\n" + project;
+    head = head.slice(0, open) + head.slice(after);
+  }
+  return { shared: head + text.slice(end), project };
+}
+
+// The engine can only reuse a prompt up to its first difference, and the tool
+// definitions follow the system prompt. Put the project text in the first user
+// message, so that projects share the rest. The mark asks the engine to save
+// the prompt up to that point, too, for the next chat in the same project.
+function moveProject(payload) {
   const messages = payload.messages ?? [];
   const user = messages.findIndex((message) => message.role === "user");
   const system = messages[0];
   if (user < 1 || system.role !== "system" || typeof system.content !== "string") return payload;
-  const start = system.content.lastIndexOf(FOLDER);
-  if (start < 0) return payload;
-  const newline = system.content.indexOf("\n", start + 1);
-  const end = newline < 0 ? system.content.length : newline;
-  const line = system.content.slice(start + 1, end) + "\n\n";
+  const parts = splitSystem(system.content);
+  if (!parts) return payload;
   const { content } = messages[user];
   const moved = [...messages];
-  moved[0] = { ...system, content: system.content.slice(0, start) + system.content.slice(end) };
+  moved[0] = { ...system, content: parts.shared };
   moved[user] = {
     ...messages[user],
-    content: typeof content === "string" ? line + content : [{ type: "text", text: line }, ...content],
+    content: [
+      { type: "text", text: parts.project, cache_control: { type: "ephemeral" } },
+      ...(typeof content === "string" ? [{ type: "text", text: content }] : content),
+    ],
   };
   return { ...payload, messages: moved };
 }
@@ -46,7 +67,7 @@ export default function(pi) {
   });
   pi.on("before_provider_request", ({payload:original},ctx) => {
     if (ctx.model?.provider !== "muse-inference" || ctx.model.id !== "glimmer_1_5") return;
-    const payload=moveFolder(original);
+    const payload=moveProject(original);
     if (full || !payload.tools?.length) return payload;
     if (payload.tool_choice && typeof payload.tool_choice === "object") return payload;
     const tools=payload.tools.filter(t=>core.has(t.function?.name));
