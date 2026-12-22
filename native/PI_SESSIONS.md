@@ -23,6 +23,17 @@ Each build ran the session once, except that an earlier version of the new build
 - **Chats.** The server keeps the last four chats, one snapshot each. It writes a chat after a 3-second pause or before another chat replaces it in memory. It no longer writes during a chain of tool calls.
 - **Date change.** Pi's prompt contains the date, so each new day used to start from zero. After 10 idle minutes, the server now evaluates the last system prompt again with the new date. This takes about 15 s of GPU time per day. A request interrupts it within about 1 s.
 
+## Project folder
+
+Pi ends its system prompt with the project folder, and the tool definitions follow it. A new project could therefore reuse only 870 of about 2,130 tokens. The [Pi extension](../pi/glimmer-fast.ts) now moves that line to the start of the first user message. It changes requests to Glimmer only, and Pi's saved sessions stay the same.
+
+| First message in a new project | Before | After |
+|---|---:|---:|
+| Tokens reused | 870 | 2,127 |
+| Time to the first token (s) | 9.46 and 9.47 | 0.31 and 0.31 |
+
+Both runs used the same engine, an empty cache and two new folders. The model named its folder, read a file by absolute path and created a file in the right place, before and after. A project with its own `AGENTS.md`, `CLAUDE.md` or skills gains less, because Pi puts those before the tool definitions too.
+
 ## Checks
 
 - 45 native tests in each weight format and 16 tests in the main crate passed.
