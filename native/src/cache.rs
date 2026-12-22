@@ -4,10 +4,11 @@ use anyhow::{ensure, Context, Result};
 use memmap2::Mmap;
 use std::{
     fs::{self, File},
-    io::{ErrorKind, Write},
+    io::{ErrorKind, Read, Write},
     ops::Range,
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
 const MAGIC: &[u8; 8] = b"EMBERKV2";
@@ -20,7 +21,102 @@ const RING_ROWS: usize = 4096;
 // before save(). Those rows fit in the unused half of every local ring.
 const _: () = assert!(crate::gpu::PREFILL + 16 <= RING_ROWS - SWA_ROWS);
 const DIGEST_BYTES: usize = 32;
-const RETAIN: usize = 4;
+/// A shared prefix of at most this many tokens keeps every row, not just the
+/// sliding window, so a prompt can also reuse only its beginning.
+const WHOLE_ROWS: usize = 3072;
+const _: () = assert!(WHOLE_ROWS + crate::gpu::PREFILL + 16 <= RING_ROWS);
+/// Loading a snapshot takes about as long as evaluating this many tokens.
+const MIN_GAIN: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// A system prompt or packed document that starts many conversations.
+    Shared,
+    /// The latest state of one conversation.
+    Chat,
+}
+
+impl Kind {
+    const ALL: [Self; 2] = [Self::Shared, Self::Chat];
+
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Chat => "kv",
+        }
+    }
+
+    fn retain(self) -> usize {
+        match self {
+            Self::Shared => 6,
+            Self::Chat => 4,
+        }
+    }
+
+    /// How many of the last rows of a sliding layer a snapshot holds.
+    fn rows(self, tokens: usize) -> usize {
+        if self == Self::Shared && tokens <= WHOLE_ROWS {
+            tokens
+        } else {
+            tokens.min(SWA_ROWS)
+        }
+    }
+}
+
+/// Whether the rings still hold all rows that a shared snapshot must have.
+/// `floor` is 2,048 tokens before the furthest row written so far.
+pub fn can_share(tokens: usize, floor: usize) -> bool {
+    tokens > WHOLE_ROWS || floor <= RING_ROWS - SWA_ROWS
+}
+
+/// The start of a prompt that came from disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Restored {
+    pub tokens: usize,
+    /// The local layers cannot go back to a length below this.
+    pub floor: usize,
+}
+
+struct Entry {
+    count: usize,
+    kind: Kind,
+    path: PathBuf,
+    used: SystemTime,
+}
+
+impl Entry {
+    fn holds(&self, ids: &[u32]) -> bool {
+        self.count <= ids.len()
+            && self.path.file_name().and_then(|name| name.to_str())
+                == Some(&file_name(&ids[..self.count], self.kind))
+    }
+
+    fn tokens(&self) -> Result<Vec<u32>> {
+        let mut data = vec![0; MAGIC.len() + 8 + self.count * TOKEN_BYTES];
+        File::open(&self.path)?.read_exact(&mut data)?;
+        Ok(data[MAGIC.len() + 8..]
+            .as_chunks::<TOKEN_BYTES>()
+            .0
+            .iter()
+            .map(|bytes| u32::from_le_bytes(*bytes))
+            .collect())
+    }
+
+    /// The number of tokens of a prompt that this snapshot can stand in for.
+    fn covers(&self, ids: &[u32]) -> usize {
+        if self.count < ids.len() && self.holds(ids) {
+            return self.count;
+        }
+        if self.kind == Kind::Chat || self.count > WHOLE_ROWS {
+            return 0;
+        }
+        // The loader checks the whole file. This only selects a candidate.
+        let common = self.tokens().map_or(0, |tokens| {
+            tokens.iter().zip(ids).take_while(|(a, b)| a == b).count()
+        });
+        common.min(ids.len().saturating_sub(1))
+    }
+}
 
 pub struct Store {
     root: PathBuf,
@@ -30,20 +126,20 @@ pub struct Store {
 /// A one-shot write of an immutable, already evaluated prompt prefix.
 #[derive(Default)]
 pub struct Checkpoint<'a> {
-    pending: Option<(&'a Store, &'a [u32])>,
+    pending: Option<(&'a Store, &'a [u32], Kind)>,
     pub elapsed_ms: f64,
 }
 
 impl<'a> Checkpoint<'a> {
-    pub fn new(store: &'a Store, ids: &'a [u32]) -> Self {
+    pub fn new(store: &'a Store, ids: &'a [u32], kind: Kind) -> Self {
         Self {
-            pending: Some((store, ids)),
+            pending: Some((store, ids, kind)),
             elapsed_ms: 0.,
         }
     }
 
     pub fn flush(&mut self, model: &Model, committed: usize, end: usize) {
-        let Some((store, ids)) = self.pending else {
+        let Some((store, ids, kind)) = self.pending else {
             return;
         };
         if ids.len() > committed {
@@ -57,7 +153,7 @@ impl<'a> Checkpoint<'a> {
             return;
         }
         let start = std::time::Instant::now();
-        if let Err(err) = store.save(model, ids) {
+        if let Err(err) = store.save(model, ids, kind) {
             eprintln!("Cache write failed: {err}");
         }
         self.elapsed_ms = start.elapsed().as_secs_f64() * 1000.;
@@ -68,12 +164,17 @@ fn prefix_intact(cut: usize, committed: usize, end: usize) -> bool {
     cut <= committed && committed <= end && end - cut <= RING_ROWS - SWA_ROWS
 }
 
-fn key(ids: &[u32]) -> String {
+fn file_name(ids: &[u32], kind: Kind) -> String {
     let mut hash = blake3::Hasher::new();
     for id in ids {
         hash.update(&id.to_le_bytes());
     }
-    format!("{}-{}.kv", ids.len(), hash.finalize().to_hex())
+    format!(
+        "{}-{}.{}",
+        ids.len(),
+        hash.finalize().to_hex(),
+        kind.suffix()
+    )
 }
 
 fn private(dir: &Path) -> Result<()> {
@@ -147,49 +248,62 @@ impl Store {
         })
     }
 
-    fn entries(&self) -> Result<Vec<(usize, fs::DirEntry)>> {
+    fn entries(&self) -> Result<Vec<Entry>> {
         let mut found = Vec::new();
         for item in fs::read_dir(&self.root)? {
             let entry = item?;
             let name = entry.file_name();
-            let Some((count, digest)) = name
-                .to_str()
-                .and_then(|name| name.strip_suffix(".kv"))
-                .and_then(|name| name.split_once('-'))
-            else {
+            let Some((stem, suffix)) = name.to_str().and_then(|name| name.split_once('.')) else {
+                continue;
+            };
+            let Some(kind) = Kind::ALL.into_iter().find(|kind| kind.suffix() == suffix) else {
+                continue;
+            };
+            let Some((count, digest)) = stem.split_once('-') else {
                 continue;
             };
             if digest.len() == 64
                 && digest.bytes().all(|b| b.is_ascii_hexdigit())
                 && entry.file_type()?.is_file()
             {
-                if let Ok(count) = count.parse::<usize>() {
-                    found.push((count, entry));
+                if let Ok(count) = count.parse() {
+                    found.push(Entry {
+                        count,
+                        kind,
+                        path: entry.path(),
+                        used: entry.metadata()?.modified()?,
+                    });
                 }
             }
         }
         Ok(found)
     }
 
-    pub fn restore(&self, model: &mut Model, ids: &[u32], min: usize) -> Result<usize> {
+    /// Snapshots that save work for this prompt, best first.
+    fn candidates(&self, ids: &[u32], cached: usize) -> Result<Vec<(usize, Entry)>> {
+        let mut found: Vec<_> = self
+            .entries()?
+            .into_iter()
+            .map(|entry| (entry.covers(ids), entry))
+            .filter(|(covered, _)| *covered >= cached + MIN_GAIN)
+            .collect();
+        found.sort_by_key(|(covered, _)| std::cmp::Reverse(*covered));
+        Ok(found)
+    }
+
+    pub fn restore(&self, model: &mut Model, ids: &[u32], cached: usize) -> Result<Restored> {
         ensure!(
             self.has_draft == model.draft.is_some(),
             "Native KV draft configuration mismatch"
         );
-        let mut entries = self.entries()?;
-        entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-        for (n, entry) in entries {
-            if n <= min
-                || n >= ids.len()
-                || n > model.cap
-                || entry.file_name() != key(&ids[..n]).as_str()
-            {
+        for (covered, entry) in self.candidates(ids, cached)? {
+            if entry.count > model.cap {
                 continue;
             }
-            let path = entry.path();
-            let buffers = regions(model, n)?;
+            let tokens = entry.tokens().unwrap_or_default();
+            let buffers = regions(model, entry.count, entry.kind)?;
             let lengths = buffers.iter().map(|region| region.len).collect::<Vec<_>>();
-            match CheckedEntry::open(&path, &ids[..n], &lengths) {
+            match CheckedEntry::open(&entry.path, &tokens, &lengths) {
                 Ok(state) => {
                     let mut remainder = state.payload();
                     // The Metal buffers are shared, the model is exclusively borrowed,
@@ -205,10 +319,15 @@ impl Store {
                             );
                         }
                     }
-                    return Ok(n);
+                    touch(&entry.path);
+                    let whole = entry.kind.rows(entry.count) == entry.count;
+                    return Ok(Restored {
+                        tokens: covered,
+                        floor: if whole { 0 } else { covered },
+                    });
                 }
                 Err(error) => {
-                    if let Err(remove) = fs::remove_file(&path) {
+                    if let Err(remove) = fs::remove_file(&entry.path) {
                         if remove.kind() != ErrorKind::NotFound {
                             return Err(remove).context("Remove damaged native KV cache");
                         }
@@ -217,29 +336,42 @@ impl Store {
                 }
             }
         }
-        Ok(0)
+        Ok(Restored::default())
     }
 
-    pub fn save(&self, model: &Model, ids: &[u32]) -> Result<()> {
+    pub fn save(&self, model: &Model, ids: &[u32], kind: Kind) -> Result<()> {
         ensure!(
             self.has_draft == model.draft.is_some(),
             "Native KV draft configuration mismatch"
         );
         ensure!(!ids.is_empty(), "Cannot save an empty token prefix");
-        let path = self.root.join(key(ids));
-        if path.exists() {
-            return Ok(());
-        }
-        let buffers = regions(model, ids.len())?;
-        let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
+        let buffers = regions(model, ids.len(), kind)?;
         // All commands that wrote the prefix have completed. Checkpoint::flush
         // allows only disjoint writes to later positions during this read.
-        let regions = buffers.iter().map(|region| unsafe {
-            std::slice::from_raw_parts(
-                region.buffer.contents().cast::<u8>().add(region.offset),
-                region.len,
-            )
-        });
+        self.publish(
+            ids,
+            kind,
+            buffers.iter().map(|region| unsafe {
+                std::slice::from_raw_parts(
+                    region.buffer.contents().cast::<u8>().add(region.offset),
+                    region.len,
+                )
+            }),
+        )
+    }
+
+    fn publish<'a>(
+        &self,
+        ids: &[u32],
+        kind: Kind,
+        regions: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<()> {
+        let path = self.root.join(file_name(ids, kind));
+        if path.exists() {
+            touch(&path);
+            return Ok(());
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
         write_entry(temp.as_file_mut(), ids, regions)?;
         temp.as_file().sync_all()?;
         if let Err(err) = temp.persist_noclobber(&path) {
@@ -247,17 +379,59 @@ impl Store {
                 return Err(err.error).context("Publish native KV cache");
             }
         }
+        self.prune(ids, kind)
+    }
+
+    fn prune(&self, ids: &[u32], kind: Kind) -> Result<()> {
         let mut entries = self.entries()?;
-        entries.sort_by_key(|(_, entry)| entry.metadata().and_then(|meta| meta.modified()).ok());
-        let excess = entries.len().saturating_sub(RETAIN);
-        for (_, entry) in entries.into_iter().take(excess) {
-            if let Err(err) = fs::remove_file(entry.path()) {
-                if err.kind() != ErrorKind::NotFound {
-                    return Err(err).context("Prune native KV cache");
-                }
+        entries.retain(|entry| entry.kind == kind);
+        if kind == Kind::Chat {
+            // The new snapshot continues these, so it replaces them.
+            let (old, rest) = entries
+                .into_iter()
+                .partition::<Vec<_>, _>(|entry| entry.count < ids.len() && entry.holds(ids));
+            for entry in old {
+                remove(&entry.path)?;
             }
+            entries = rest;
+        }
+        entries.sort_by_key(|entry| entry.used);
+        let excess = entries.len().saturating_sub(kind.retain());
+        for entry in entries.into_iter().take(excess) {
+            remove(&entry.path)?;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn forget(&self, ids: &[u32]) -> Result<()> {
+        remove(&self.root.join(file_name(ids, Kind::Shared)))
+    }
+
+    /// The tokens of the shared prefix used last, unless that was long ago.
+    pub fn last_shared(&self, max_age: Duration) -> Result<Option<Vec<u32>>> {
+        self.entries()?
+            .into_iter()
+            .filter(|entry| entry.kind == Kind::Shared)
+            .max_by_key(|entry| entry.used)
+            .filter(|entry| entry.used.elapsed().is_ok_and(|age| age < max_age))
+            .map(|entry| entry.tokens())
+            .transpose()
+    }
+}
+
+/// Marks a snapshot as used. Pruning removes the least recently used first.
+fn touch(path: &Path) {
+    let marked = File::open(path).and_then(|file| file.set_modified(SystemTime::now()));
+    if let Err(err) = marked {
+        eprintln!("Could not mark a KV snapshot as used: {err}");
+    }
+}
+
+fn remove(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != ErrorKind::NotFound => Err(err).context("Prune native KV cache"),
+        _ => Ok(()),
     }
 }
 
@@ -267,11 +441,8 @@ struct Region<'a> {
     len: usize,
 }
 
-fn row_ranges(tokens: usize, sliding: bool) -> [Range<usize>; 2] {
-    if !sliding {
-        return [0..tokens, 0..0];
-    }
-    let keep = tokens.min(SWA_ROWS);
+/// The ring rows that hold the last `keep` tokens, in token order.
+fn row_ranges(tokens: usize, keep: usize) -> [Range<usize>; 2] {
     let start = (tokens - keep) % RING_ROWS;
     let end = start + keep;
     [start..end.min(RING_ROWS), 0..end.saturating_sub(RING_ROWS)]
@@ -281,11 +452,10 @@ fn layer_regions<'a>(
     regions: &mut Vec<Region<'a>>,
     buffers: [&'a metal::Buffer; 2],
     row_bytes: usize,
-    tokens: usize,
-    sliding: bool,
+    ranges: [Range<usize>; 2],
 ) -> Result<()> {
     for buffer in buffers {
-        for rows in row_ranges(tokens, sliding) {
+        for rows in ranges.clone() {
             if rows.is_empty() {
                 continue;
             }
@@ -313,19 +483,23 @@ fn layer_regions<'a>(
     Ok(())
 }
 
-fn regions(model: &Model, tokens: usize) -> Result<Vec<Region<'_>>> {
+fn regions(model: &Model, tokens: usize, kind: Kind) -> Result<Vec<Region<'_>>> {
     ensure!(
         tokens > 0 && tokens <= model.cap,
         "Invalid native KV token count"
     );
+    let sliding = row_ranges(tokens, kind.rows(tokens));
     let mut regions = Vec::new();
     for (i, layer) in model.layers.iter().enumerate() {
         layer_regions(
             &mut regions,
             [&layer.key, &layer.val],
             KV_ROW_BYTES,
-            tokens,
-            i % 4 != 3,
+            if i % 4 == 3 {
+                [0..tokens, 0..0]
+            } else {
+                sliding.clone()
+            },
         )?;
     }
     if let Some(draft) = &model.draft {
@@ -334,8 +508,7 @@ fn regions(model: &Model, tokens: usize) -> Result<Vec<Region<'_>>> {
                 &mut regions,
                 [&layer.key, &layer.val],
                 DRAFT_KV_ROW_BYTES,
-                tokens,
-                true,
+                sliding.clone(),
             )?;
         }
     }
@@ -479,13 +652,13 @@ mod tests {
                 .first()
                 .copied();
         }
-        store.save(&model, &ids)?;
-        let path = store.root.join(key(&ids));
+        store.save(&model, &ids, Kind::Chat)?;
+        let path = store.root.join(file_name(&ids, Kind::Chat));
         let reference = work.path().join("serial");
         fs::rename(&path, &reference)?;
         // No outstanding GPU commands. Clear the prefix so a missed KV
         // write in the second pass cannot inherit the reference value.
-        for region in regions(&model, END)? {
+        for region in regions(&model, END, Kind::Chat)? {
             unsafe {
                 std::ptr::write_bytes(
                     region.buffer.contents().cast::<u8>().add(region.offset),
@@ -496,7 +669,7 @@ mod tests {
         }
         let mut batch = model.eval(&ids[START..], START, 1)?;
         assert_eq!(batch, [token.unwrap()]);
-        let mut checkpoint = Checkpoint::new(&store, &ids);
+        let mut checkpoint = Checkpoint::new(&store, &ids, Kind::Chat);
         model.verify_draft(&mut batch, END, 7, true, &mut checkpoint)?;
         assert!(checkpoint.pending.is_none());
         let mut a = File::open(reference)?;
@@ -512,6 +685,71 @@ mod tests {
             b.read_exact(&mut right[..n])?;
             assert!(left[..n] == right[..n], "checkpoint bytes differ");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_snapshots_need_every_early_row() {
+        // The rings wrap at 4,096 rows, so a floor above 2,048 means that
+        // the first rows are gone.
+        assert!(can_share(2500, 0) && can_share(2500, 2048));
+        assert!(!can_share(2500, 2049));
+        assert!(can_share(WHOLE_ROWS + 1, 3000));
+    }
+
+    #[test]
+    #[ignore = "requires Glimmer weights, 20 GB Metal memory and 200 MB of temporary space"]
+    fn partly_reused_system_prompt_matches_fresh_evaluation() -> Result<()> {
+        const SHARED: usize = 700;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut model = Model::new(
+            &root.join(crate::WEIGHTS),
+            8192,
+            Some(&root.join(crate::DRAFT_PATH)),
+        )?;
+        let (_work, mut store) = test_store()?;
+        store.has_draft = true;
+        let ids = |seed: usize, n: usize| (0..n).map(move |i| (i * seed % 10_007) as u32);
+        let first: Vec<u32> = ids(467, 1500).collect();
+        let second: Vec<u32> = ids(467, SHARED).chain(ids(733, 300)).collect();
+        let eval = |model: &Model, ids: &[u32], mut at: usize| -> Result<Vec<u32>> {
+            let mut out = Vec::new();
+            while at < ids.len() {
+                let end = ids.len().min(at + crate::gpu::PREFILL);
+                out = model.eval(&ids[at..end], at, 16)?;
+                at = end;
+            }
+            Ok(out)
+        };
+        let bytes = |model: &Model| -> Result<Vec<u8>> {
+            let regions = regions(model, second.len(), Kind::Shared)?;
+            Ok(regions
+                .iter()
+                .flat_map(|region| unsafe {
+                    std::slice::from_raw_parts(
+                        region.buffer.contents().cast::<u8>().add(region.offset),
+                        region.len,
+                    )
+                })
+                .copied()
+                .collect())
+        };
+        let expected = eval(&model, &second, 0)?;
+        let reference = bytes(&model)?;
+        eval(&model, &first, 0)?;
+        store.save(&model, &first, Kind::Shared)?;
+        // Leave no usable rows behind.
+        eval(&model, &ids(911, 1500).collect::<Vec<_>>(), 0)?;
+        let restored = store.restore(&mut model, &second, 0)?;
+        assert_eq!(
+            restored,
+            Restored {
+                tokens: SHARED,
+                floor: 0
+            }
+        );
+        assert_eq!(eval(&model, &second, SHARED)?, expected);
+        assert!(bytes(&model)? == reference, "KV bytes differ");
         Ok(())
     }
 
@@ -556,20 +794,106 @@ mod tests {
 
     #[test]
     fn sliding_ranges_wrap_in_token_order() {
-        assert_eq!(row_ranges(1024, true), [0..1024, 0..0]);
-        assert_eq!(row_ranges(4095, true), [2047..4095, 0..0]);
-        assert_eq!(row_ranges(4096, true), [2048..4096, 0..0]);
-        assert_eq!(row_ranges(4097, true), [2049..4096, 0..1]);
-        assert_eq!(row_ranges(6144, true), [0..2048, 0..0]);
-        assert_eq!(row_ranges(8191, true), [2047..4095, 0..0]);
-        assert_eq!(row_ranges(8192, true), [2048..4096, 0..0]);
-        assert_eq!(row_ranges(8193, true), [2049..4096, 0..1]);
-        assert_eq!(row_ranges(8193, false), [0..8193, 0..0]);
+        assert_eq!(row_ranges(1024, 2048.min(1024)), [0..1024, 0..0]);
+        assert_eq!(row_ranges(4095, 2048.min(4095)), [2047..4095, 0..0]);
+        assert_eq!(row_ranges(4096, 2048.min(4096)), [2048..4096, 0..0]);
+        assert_eq!(row_ranges(4097, 2048.min(4097)), [2049..4096, 0..1]);
+        assert_eq!(row_ranges(6144, 2048.min(6144)), [0..2048, 0..0]);
+        assert_eq!(row_ranges(8191, 2048.min(8191)), [2047..4095, 0..0]);
+        assert_eq!(row_ranges(8192, 2048.min(8192)), [2048..4096, 0..0]);
+        assert_eq!(row_ranges(8193, 2048.min(8193)), [2049..4096, 0..1]);
+        assert_eq!(row_ranges(3000, 3000), [0..3000, 0..0]);
     }
 
     #[test]
     fn exact_order() {
-        assert_ne!(key(&[1, 2, 3]), key(&[2, 1, 3]));
-        assert_ne!(key(&[1, 2]), key(&[1, 2, 0]));
+        let name = |ids: &[u32]| file_name(ids, Kind::Chat);
+        assert_ne!(name(&[1, 2, 3]), name(&[2, 1, 3]));
+        assert_ne!(name(&[1, 2]), name(&[1, 2, 0]));
+    }
+
+    fn test_store() -> Result<(tempfile::TempDir, Store)> {
+        let work = tempfile::tempdir()?;
+        let root = work.path().to_owned();
+        Ok((
+            work,
+            Store {
+                root,
+                has_draft: false,
+            },
+        ))
+    }
+
+    /// Snapshots a run of `n` tokens and dates it `age` seconds ago.
+    fn add(store: &Store, first: u32, n: usize, kind: Kind, age: u64) -> Result<Vec<u32>> {
+        let ids: Vec<u32> = (first..).take(n).collect();
+        store.publish(&ids, kind, [])?;
+        File::open(store.root.join(file_name(&ids, kind)))?
+            .set_modified(SystemTime::now() - Duration::from_secs(age))?;
+        Ok(ids)
+    }
+
+    #[test]
+    fn chats_do_not_evict_system_prompts() -> Result<()> {
+        let (_work, store) = test_store()?;
+        let system = add(&store, 0, 300, Kind::Shared, 1000)?;
+        let mut chats = Vec::new();
+        for i in 0..6 {
+            chats.push(add(
+                &store,
+                10_000 * (i + 1),
+                400,
+                Kind::Chat,
+                900 - u64::from(i),
+            )?);
+        }
+        let entries = store.entries()?;
+        let kept = |ids: &[u32]| entries.iter().any(|entry| entry.holds(ids));
+        assert!(kept(&system));
+        assert_eq!(
+            chats.iter().map(|ids| kept(ids)).collect::<Vec<_>>(),
+            [false, false, true, true, true, true]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_chat_replaces_its_earlier_snapshot() -> Result<()> {
+        let (_work, store) = test_store()?;
+        for (n, kind) in [(300, Kind::Shared), (400, Kind::Chat), (500, Kind::Chat)] {
+            add(&store, 0, n, kind, 0)?;
+        }
+        add(&store, 7000, 350, Kind::Chat, 0)?;
+        let mut counts: Vec<_> = store.entries()?.iter().map(|entry| entry.count).collect();
+        counts.sort();
+        assert_eq!(counts, [300, 350, 500]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_system_prompt_also_covers_its_beginning() -> Result<()> {
+        let (_work, store) = test_store()?;
+        let long = WHOLE_ROWS + 1;
+        add(&store, 0, 2500, Kind::Shared, 0)?;
+        add(&store, 0, 2000, Kind::Chat, 0)?;
+        add(&store, 100_000, long, Kind::Shared, 0)?;
+        let best = |ids: &[u32], cached| -> Result<Vec<usize>> {
+            Ok(store
+                .candidates(ids, cached)?
+                .iter()
+                .map(|(n, _)| *n)
+                .collect())
+        };
+        // Another project: the same instructions up to its working directory.
+        let mut other: Vec<u32> = (0..900).chain(50_000..51_500).collect();
+        assert_eq!(best(&other, 0)?, [900]);
+        assert_eq!(best(&other, 900)?, [0; 0]);
+        other.truncate(900);
+        assert_eq!(best(&other, 0)?, [899]);
+        // Only the sliding window of a long prefix is stored.
+        let long_ids: Vec<u32> = (100_000..).take(long + 9).collect();
+        assert_eq!(best(&long_ids, 0)?, [long]);
+        assert_eq!(best(&long_ids[..long - 1], 0)?, [0; 0]);
+        Ok(())
     }
 }

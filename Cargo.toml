@@ -9,9 +9,10 @@ repository="https://github.com/mfunkie/emberkv"
 anyhow="1"
 blake3="1"
 tempfile="3"
-serde_json="1"
+serde="1"
+serde_json={version="1",features=["preserve_order"]}
 tiny_http="0.12"
-minijinja={version="2",features=["json","builtins"]}
+minijinja={version="2",features=["json","builtins","preserve_order"]}
 minijinja-contrib={version="2",features=["pycompat"]}
 chrono="0.4"
 [build-dependencies]

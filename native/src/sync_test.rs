@@ -213,3 +213,66 @@ fn paired_variants() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires both Glimmer GGUF files, 20 GB Metal memory and 500 MB of temporary space"]
+fn idle_work_prepares_the_next_day_and_saves_the_chat() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    env::set_current_dir(root)?;
+    let work = tempfile::tempdir()?;
+    for (name, value) in [("PERSIST_KV", "1"), ("DRAFT", "7"), ("LOOKUP", "1")] {
+        env::set_var(name, value);
+    }
+    env::set_var("KV_DIR", work.path().join("kv"));
+    let mut engine = Engine::new()?;
+    let tools = json!([{"type":"function","function":{
+        "name":"read","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}
+    }}]);
+    let ask = |engine: &mut Engine, question: &str| -> Result<(String, usize)> {
+        let messages = json!([
+            {"role":"system","content":"You are a careful assistant."},
+            {"role":"user","content":question}
+        ]);
+        let mut reply = String::new();
+        let (usage, _) = engine.generate_with_tools(&messages, &tools, 40, |delta| {
+            reply.push_str(&format!("{delta:?}"));
+            Ok(())
+        })?;
+        let cached = usage["prompt_tokens_details"]["cached_tokens"].as_u64();
+        Ok((reply, cached.unwrap() as usize))
+    };
+    let (expected, cached) = ask(&mut engine, "Name three colors.")?;
+    assert_eq!(cached, 0);
+
+    // Date the stored system prompt back. Only its tokens matter here.
+    let store = engine.store.clone().unwrap();
+    let today = store.last_shared(PREPARE_MAX_AGE)?.unwrap();
+    let text = engine.tokenizer.decode(&today, false).unwrap();
+    let old = prompt::redate(&text, "1999-01-01").unwrap();
+    let old = engine.tokenizer.encode(old, false).unwrap();
+    store.save(&engine.model, old.get_ids(), cache::Kind::Shared)?;
+    store.forget(&today)?;
+
+    // A long chat in memory reaches the disk before the preparation.
+    let long = "The tide rises at six. ".repeat(60);
+    ask(&mut engine, &long)?;
+    assert_eq!(engine.idle_delay(), SAVE_DELAY);
+    engine.idle()?;
+    assert!(engine.unsaved.is_none() && engine.saved > today.len() + 256);
+
+    // Without tools, the prompt has another beginning.
+    let other = json!([{"role":"user","content":"Hello"}]);
+    engine.generate_with_tools(&other, &Value::Null, 4, |_| Ok(()))?;
+    engine.last_request = Instant::now().checked_sub(PREPARE_DELAY).unwrap();
+    engine.idle()?;
+    assert!(engine.preparing.is_some());
+    while engine.idle_delay().is_zero() {
+        engine.idle()?;
+    }
+    assert_eq!(engine.history, today);
+    let (reply, cached) = ask(&mut engine, "Name three colors.")?;
+    assert_eq!((reply, cached), (expected, today.len()));
+    let (_, cached) = ask(&mut engine, &long)?;
+    assert!(cached > today.len() + 256);
+    Ok(())
+}

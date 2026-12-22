@@ -1,0 +1,35 @@
+# Pi sessions on the M4 Pro
+
+EmberKV Native, Meta Muse Glimmer 1.5 30B Q4_K with DFlash2, Apple M4 Pro (20 GPU cores) with 48 GB of unified memory. 22 December 2026.
+
+This round measures a short scripted Pi session instead of single prompts. Two of its six prompts failed before, even after Pi retried them. Both now work, and a saved chat resumes in 1 second instead of 25.
+
+| Time to the first token (s) | Before | After |
+|---|---:|---:|
+| First message, nothing cached | 15.2 | 15.8 |
+| First message in another project | failed | 9.5 and 9.8 |
+| New chat in a known project | 0.3 | 0.4 |
+| Next message in a chat | 0.88 | 0.22 |
+| Chat resumed after a server restart | 24.7 | 1.0 |
+
+Each build ran the session once, except that an earlier version of the new build ran it too, with similar times. The model chose different steps in the two builds, so compare matching rows, not totals. The logs list every request [before](results/pi-sessions/before.txt) and [after](results/pi-sessions/after.txt). Decoding speed did not change: 56.0 tok/s before and 56.1 after, in four alternating runs each. Two prompts without tools gave identical text.
+
+## Changes
+
+- **Tool names.** Glimmer sometimes calls `bash.bash` instead of `bash`. The server rejected that with an HTTP 500 error, and so did earlier builds. It now follows the rule in Meta's parser.
+- **Tool definitions.** The prompt listed JSON keys in alphabetical order without spaces. It now matches Meta's template byte for byte. Four recorded Pi conversations were compared. Replies to requests with tools can therefore differ from earlier builds. The first message has about 80 more tokens.
+- **Reasoning and progress text.** The server used to drop both. It now returns them as `reasoning_content` and `content`, like Meta's server. Pi sends them back, so the next prompt repeats the generated tokens and the server does not evaluate them again. Pi shows this text.
+- **Shared prefixes.** System prompts have their own six places on disk, by last use. Chats can no longer displace them. A new project can reuse the prompt up to its working directory. Prefixes above 3,072 tokens require a full match.
+- **Chats.** The server keeps the last four chats, one snapshot each. It writes a chat after a 3-second pause or before another chat replaces it in memory. It no longer writes during a chain of tool calls.
+- **Date change.** Pi's prompt contains the date, so each new day used to start from zero. After 10 idle minutes, the server now evaluates the last system prompt again with the new date. This takes about 15 s of GPU time per day. A request interrupts it within about 1 s.
+
+## Checks
+
+- 45 native tests in each weight format and 16 tests in the main crate passed.
+- A model test compared a partly reused system prompt with fresh evaluation. All cache bytes matched.
+- A model test covered the chat snapshot, the date change and the reply after it.
+- The tests for concurrent snapshots and committed draft branches passed again.
+
+## Limits
+
+Reading new text still dominates. Prefill runs at about 135 tok/s, so a 5,000-token file takes about 37 s. A server that stops within 3 seconds of a reply loses the latest part of that chat's snapshot.

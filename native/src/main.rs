@@ -13,22 +13,44 @@ mod prompt;
 mod residency;
 use anyhow::{anyhow, ensure, Result};
 use serde_json::{json, Value};
-use std::{env, path::Path, time::Instant};
+use std::{
+    env,
+    path::Path,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use tokenizers::Tokenizer;
 const WEIGHTS: &str = "weights/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
 const DRAFT_PATH: &str = "weights/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
 const TOK: &str =
     ".venv/lib/python3.12/site-packages/muse_inference/tokenizers/glimmer_1_5/tokenizer.json";
+/// Write a conversation to disk after a pause this long. A tool loop seldom
+/// pauses that long, so it does not write a snapshot for every tool result.
+const SAVE_DELAY: Duration = Duration::from_secs(3);
+/// Prepare the next day's system prompt only after a longer break.
+const PREPARE_DELAY: Duration = Duration::from_secs(600);
+const PREPARE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+/// A request can wait for at most one group of this many tokens (1 s).
+const PREPARE_GROUP: usize = 128;
+
 struct Engine {
     context: usize,
     model: gpu::Model,
-    tokenizer: Tokenizer,
+    tokenizer: Rc<Tokenizer>,
     history: Vec<u32>,
     reuse_floor: usize,
     // The last successful prompt boundary and its greedy target prediction.
     first_token: Option<(usize, u32)>,
     width: usize,
-    store: Option<cache::Store>,
+    store: Option<Rc<cache::Store>>,
+    /// How much of `history` the snapshots on disk hold.
+    saved: usize,
+    /// A prefix of `history` to write to disk at the next pause.
+    unsaved: Option<usize>,
+    last_request: Instant,
+    /// The last day for which `idle` looked for a system prompt to prepare.
+    prepared_day: String,
+    preparing: Option<Vec<u32>>,
 }
 impl Engine {
     fn new() -> Result<Self> {
@@ -37,12 +59,12 @@ impl Engine {
             (128..=1048576).contains(&context),
             "Native context must be 128..1048576"
         );
-        let tokenizer = Tokenizer::from_file(TOK).map_err(|e| anyhow!(e))?;
+        let tokenizer = Rc::new(Tokenizer::from_file(TOK).map_err(|e| anyhow!(e))?);
         let width: usize = env::var("DRAFT").unwrap_or("0".into()).parse()?;
         ensure!(width <= 15, "DRAFT must be 0..15");
         let store = if env::var("PERSIST_KV").as_deref() == Ok("1") {
             let dir = env::var("KV_DIR").unwrap_or("cache".into());
-            Some(if width == 0 {
+            Some(Rc::new(if width == 0 {
                 cache::Store::new(Path::new(&dir), Path::new(WEIGHTS))?
             } else {
                 cache::Store::with_draft(
@@ -50,7 +72,7 @@ impl Engine {
                     Path::new(WEIGHTS),
                     Some(Path::new(DRAFT_PATH)),
                 )?
-            })
+            }))
         } else {
             None
         };
@@ -75,7 +97,109 @@ impl Engine {
             first_token: None,
             width,
             store,
+            saved: 0,
+            unsaved: None,
+            last_request: Instant::now(),
+            prepared_day: String::new(),
+            preparing: None,
         })
+    }
+
+    fn save_chat(&mut self) {
+        let (Some(store), Some(cut)) = (&self.store, self.unsaved.take()) else {
+            return;
+        };
+        // Local layers still hold the window of any prefix past the floor.
+        if cut < self.reuse_floor || cut > self.history.len() {
+            return;
+        }
+        match store.save(&self.model, &self.history[..cut], cache::Kind::Chat) {
+            Ok(()) => self.saved = cut,
+            Err(err) => eprintln!("Cache write failed: {err:#}"),
+        }
+    }
+
+    /// How long the server may wait for a request before it calls `idle`.
+    fn idle_delay(&self) -> Duration {
+        if self.unsaved.is_some() {
+            SAVE_DELAY
+        } else if self.preparing.is_some() {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(60)
+        }
+    }
+
+    fn idle(&mut self) -> Result<()> {
+        if self.unsaved.is_some() {
+            self.save_chat();
+            return Ok(());
+        }
+        if self.preparing.is_none() && self.last_request.elapsed() >= PREPARE_DELAY {
+            let today = prompt::today();
+            if today != self.prepared_day {
+                self.prepared_day.clone_from(&today);
+                self.preparing = self.outdated_system_prompt(&today)?;
+            }
+        }
+        if let Some(ids) = self.preparing.take() {
+            if !self.prepare(&ids)? {
+                self.preparing = Some(ids);
+            }
+        }
+        Ok(())
+    }
+
+    /// A system prompt contains the date, so each new day invalidates it.
+    fn outdated_system_prompt(&self, today: &str) -> Result<Option<Vec<u32>>> {
+        let Some(store) = &self.store else {
+            return Ok(None);
+        };
+        let Some(ids) = store.last_shared(PREPARE_MAX_AGE)? else {
+            return Ok(None);
+        };
+        let text = self.tokenizer.decode(&ids, false).map_err(|e| anyhow!(e))?;
+        let encode = |text: &str| -> Result<Vec<u32>> {
+            let tokens = self.tokenizer.encode(text, false).map_err(|e| anyhow!(e))?;
+            Ok(tokens.get_ids().to_vec())
+        };
+        match prompt::redate(&text, today) {
+            Some(moved) if encode(&text)? == ids => Ok(Some(encode(&moved)?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Evaluates the next group of a system prompt. Returns true at its end.
+    fn prepare(&mut self, ids: &[u32]) -> Result<bool> {
+        self.first_token = None;
+        let (at, _) = reusable_prefix(ids, &self.history, self.reuse_floor, None);
+        self.rewind(at);
+        self.model.reserve(ids.len(), at)?;
+        let end = ids.len().min(at + PREPARE_GROUP);
+        self.model.eval(&ids[at..end], at, 0)?;
+        self.history.extend_from_slice(&ids[at..end]);
+        self.reuse_floor = self.reuse_floor.max(end.saturating_sub(2048));
+        if end < ids.len() {
+            return Ok(false);
+        }
+        if let Some(store) = &self.store {
+            if cache::can_share(end, self.reuse_floor) {
+                store.save(&self.model, ids, cache::Kind::Shared)?;
+                self.saved = end;
+            }
+        }
+        eprintln!("Prepared the system prompt for {}", self.prepared_day);
+        Ok(true)
+    }
+
+    fn rewind(&mut self, length: usize) {
+        if length == 0 {
+            self.reuse_floor = 0;
+        }
+        if length < self.saved {
+            self.saved = 0;
+        }
+        self.history.truncate(length);
     }
     fn pack(&mut self, text: &str) -> Result<()> {
         ensure!(!text.is_empty(), "Empty document");
@@ -99,13 +223,18 @@ impl Engine {
             "Document does not fit"
         );
         self.model.reserve(n, 0)?;
-        let disk = store.restore(&mut self.model, &ids[..=n], 0)?;
+        let restored = store.restore(&mut self.model, &ids[..=n], 0)?;
+        let disk = if cache::can_share(n, restored.floor) {
+            restored.tokens
+        } else {
+            0
+        };
         let mut pos = disk;
         for part in ids[disk..n].chunks(gpu::PREFILL) {
             self.model.eval(part, pos, 0)?;
             pos += part.len();
         }
-        store.save(&self.model, &ids[..n])?;
+        store.save(&self.model, &ids[..n], cache::Kind::Shared)?;
         println!("Stored {n} tokens ({disk} restored)");
         Ok(())
     }
@@ -114,9 +243,11 @@ impl Engine {
         messages: &Value,
         tools: &Value,
         limit: usize,
-        mut emit: impl FnMut(&str) -> Result<()>,
+        mut emit: impl FnMut(prompt::Delta) -> Result<()>,
     ) -> Result<(Value, Vec<Value>)> {
         let start = Instant::now();
+        self.last_request = Instant::now();
+        self.preparing = None;
         self.model.keep_resident();
         let text = prompt::render_tools(messages, tools)?;
         let enc = self
@@ -137,37 +268,47 @@ impl Engine {
             self.reuse_floor,
             self.first_token.take(),
         );
-        if cached == 0 {
-            self.reuse_floor = 0;
+        if self.unsaved.is_some_and(|cut| cached < cut) {
+            self.save_chat();
         }
-        self.history.truncate(cached);
+        self.rewind(cached);
         self.model.reserve(n, cached)?;
         let load = Instant::now();
         let disk = match &self.store {
             Some(store) if cached < n => store.restore(&mut self.model, ids, cached)?,
-            _ => 0,
+            _ => cache::Restored::default(),
         };
+        let floor = disk.floor;
+        let disk = disk.tokens;
         if disk > cached {
             self.history.extend_from_slice(&ids[cached..disk]);
-            self.reuse_floor = if disk > 2048 { disk } else { 0 };
+            self.reuse_floor = floor;
+            self.saved = disk;
         }
         let read_ms = load.elapsed().as_secs_f64() * 1000.;
         let cached = self.history.len();
         let mut next = prediction;
         let begin = Instant::now();
+        let store = self.store.clone();
         let mut checkpoint = cache::Checkpoint::default();
-        if let Some(store) = &self.store {
-            let mut cut = n.saturating_sub(33);
-            if cached < 256 && tools.as_array().is_some_and(|v| !v.is_empty()) {
-                if let Some((sys, _)) = text.split_once("<|start|>user") {
-                    let prefix = self.tokenizer.encode(sys, false).map_err(|e| anyhow!(e))?;
-                    if ids.starts_with(prefix.get_ids()) && prefix.len() < n {
-                        cut = prefix.len();
+        if let Some(store) = &store {
+            if tools.as_array().is_some_and(|v| !v.is_empty()) {
+                if let Some((system, _)) = text.split_once("<|start|>user") {
+                    let prefix = self
+                        .tokenizer
+                        .encode(system, false)
+                        .map_err(|e| anyhow!(e))?;
+                    let cut = prefix.len();
+                    if cut >= (cached + 128).max(256)
+                        && cut < n
+                        && cache::can_share(cut, self.reuse_floor)
+                        && ids.starts_with(prefix.get_ids())
+                    {
+                        checkpoint =
+                            cache::Checkpoint::new(store, &ids[..cut], cache::Kind::Shared);
+                        self.saved = cut;
                     }
                 }
-            }
-            if cut >= 256 && cut >= cached + 128 {
-                checkpoint = cache::Checkpoint::new(store, &ids[..cut]);
             }
         }
         for chunk in ids[self.history.len()..].chunks(gpu::PREFILL) {
@@ -190,11 +331,15 @@ impl Engine {
             }
         }
         self.reuse_floor = self.reuse_floor.max(n.saturating_sub(2048));
+        // Leave out the last tokens, which the next request may not repeat.
+        let cut = n.saturating_sub(33);
+        self.unsaved = (cut >= (self.saved + 128).max(256)).then_some(cut);
         let first_id = next.ok_or_else(|| anyhow!("No target prediction after prefill"))?;
         let mut next = first_id;
         let first = Instant::now();
         let mut output = prompt::Output::default();
-        let mut stream = self.tokenizer.decode_stream(false);
+        let tokenizer = self.tokenizer.clone();
+        let mut stream = tokenizer.decode_stream(false);
         let budget = limit.min(self.context - n);
         let trace_ids = env::var_os("TRACE_IDS").is_some();
         let mut count = 0;
@@ -219,8 +364,8 @@ impl Engine {
                 eprint!("{next} ");
             }
             if let Some(piece) = stream.step(next).map_err(|e| anyhow!(e))? {
-                if let Some(s) = output.push(piece.as_bytes()) {
-                    emit(&s)?
+                if let Some(delta) = output.push(piece.as_bytes()) {
+                    emit(delta)?
                 }
                 if matches!(piece.as_str(), "<|eot|>" | "<|end_of_text|>") {
                     break;
@@ -252,6 +397,9 @@ impl Engine {
                 width
             };
             let end = pos + batch.len() + width;
+            if self.unsaved.is_some_and(|cut| cut + 2048 < end) {
+                self.save_chat(); // Before a long reply overwrites its window.
+            }
             self.reuse_floor = self.reuse_floor.max(end.saturating_sub(2048));
             self.model.reserve(end, pos)?;
             let (plan, mut verified) = if width > 0 && chained {
@@ -296,6 +444,7 @@ impl Engine {
             next = queued.pop_front().unwrap();
         }
         self.model.keep_resident();
+        self.last_request = Instant::now();
         // A one-token response may never submit a decode command.
         checkpoint.flush(&self.model, n, n);
         self.history.truncate(n + count - 1);
@@ -379,10 +528,13 @@ fn main() -> Result<()> {
         "ask" | "ask-file" => {
             let mut engine = Engine::new()?;
             let limit = env::var("LIMIT").unwrap_or("512".into()).parse()?;
-            let (usage, _) = engine.generate_with_tools(&messages, &Value::Null, limit, |s| {
-                print!("{s}");
-                Ok(())
-            })?;
+            let (usage, _) =
+                engine.generate_with_tools(&messages, &Value::Null, limit, |delta| {
+                    if let prompt::Delta::Text(s) = delta {
+                        print!("{s}");
+                    }
+                    Ok(())
+                })?;
             println!();
             eprintln!("{usage}");
             Ok(())

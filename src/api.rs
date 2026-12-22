@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::prompt::Delta;
 use anyhow::{anyhow, bail, ensure, Result};
 use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -17,12 +18,21 @@ pub fn serve(mut engine: crate::Engine) -> Result<()> {
     let server = Server::http(ADDRESS).map_err(|error| anyhow!("bind {ADDRESS}: {error}"))?;
     eprintln!("Glimmer API at http://{ADDRESS}/v1");
 
-    for request in server.incoming_requests() {
-        if let Err(error) = handle(request, &mut engine) {
-            eprintln!("HTTP request failed: {error:#}");
+    loop {
+        // One thread owns the engine, so idle work must come in short steps.
+        match server.recv_timeout(engine.idle_delay())? {
+            Some(request) => {
+                if let Err(error) = handle(request, &mut engine) {
+                    eprintln!("HTTP request failed: {error:#}");
+                }
+            }
+            None => {
+                if let Err(error) = engine.idle() {
+                    eprintln!("Idle work failed: {error:#}");
+                }
+            }
         }
     }
-    Ok(())
 }
 
 fn handle(mut request: Request, engine: &mut crate::Engine) -> Result<()> {
@@ -83,19 +93,25 @@ fn handle(mut request: Request, engine: &mut crate::Engine) -> Result<()> {
         return stream(request, engine, &completion);
     }
 
-    let mut content = String::new();
+    let (mut content, mut reasoning) = (String::new(), String::new());
     match engine.generate_with_tools(
         &completion.messages,
         &completion.tools,
         completion.limit,
-        |text| {
-            content.push_str(text);
+        |delta| {
+            match delta {
+                Delta::Text(text) => content.push_str(&text),
+                Delta::Thought(text) => reasoning.push_str(&text),
+            }
             Ok(())
         },
     ) {
         Ok((usage, calls)) => {
             let reason = completion.finish_reason(&usage, !calls.is_empty());
             let mut message = json!({"role": "assistant", "content": content});
+            if !reasoning.is_empty() {
+                message["reasoning_content"] = json!(reasoning);
+            }
             if !calls.is_empty() {
                 if content.is_empty() {
                     message["content"] = Value::Null;
@@ -374,15 +390,16 @@ fn stream(request: Request, engine: &mut crate::Engine, completion: &Completion)
         &completion.messages,
         &completion.tools,
         completion.limit,
-        |text| {
-            if text.is_empty() {
-                return Ok(());
-            }
+        |delta| {
+            let delta = match delta {
+                Delta::Text(text) => json!({"content": text}),
+                Delta::Thought(text) => json!({"reasoning_content": text}),
+            };
             let writer = stream_writer(&mut request, &mut writer, completion)?;
             send_event(
                 writer,
                 &completion.chunk(json!([{
-                    "index": 0, "delta": {"content": text}, "finish_reason": null
+                    "index": 0, "delta": delta, "finish_reason": null
                 }])),
             )
         },

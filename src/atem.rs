@@ -62,15 +62,28 @@ fn typed(raw: &str, schema: &Value) -> Result<Value> {
     Ok(value)
 }
 
-pub fn arguments(recipient: &str, body: &str, schema: &Value) -> Result<Value> {
+/// Finds the tool that an invocation names. As in Meta's parser, `name.name`
+/// also means `name`, and the invocation decides, not the frame's recipient.
+fn declared<'a>(tools: &'a [Value], called: &str) -> Option<&'a Value> {
+    let named = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool["function"]["name"].as_str() == Some(name))
+    };
+    named(called).or_else(|| {
+        let (scope, name) = called.split_once('.')?;
+        named(name).filter(|_| scope == name)
+    })
+}
+
+pub fn call(body: &str, tools: &[Value]) -> Result<(String, Value)> {
     let body = body.trim();
     let wrapped = body.strip_prefix("<atem:function_calls>");
     let (name, mut tail) = open_tag(wrapped.unwrap_or(body).trim_start(), "<atem:invoke")
         .context("Invalid ATEM invocation")?;
-    ensure!(
-        name == recipient,
-        "ATEM invocation does not match its recipient"
-    );
+    let function =
+        &declared(tools, name).with_context(|| format!("Tool {name} is not declared"))?["function"];
+    let schema = &function["parameters"];
     let mut args = Map::new();
     tail = tail.trim_start();
     while let Some((key, rest)) = open_tag(tail, "<atem:parameter") {
@@ -107,5 +120,6 @@ pub fn arguments(recipient: &str, body: &str, schema: &Value) -> Result<Value> {
             ensure!(args.contains_key(key), "Missing tool argument {key}");
         }
     }
-    Ok(Value::Object(args))
+    let name = function["name"].as_str().unwrap_or_default().into();
+    Ok((name, Value::Object(args)))
 }

@@ -149,11 +149,18 @@ impl Engine {
         unsafe { gr_clear(self.backend.as_ptr()) };
         self.history.clear();
     }
+    /// This engine has no work between requests.
+    pub fn idle_delay(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(3600)
+    }
+    pub fn idle(&mut self) -> Result<()> {
+        Ok(())
+    }
     pub fn generate(
         &mut self,
         messages: &Value,
         limit: usize,
-        emit: impl FnMut(&str) -> Result<()>,
+        emit: impl FnMut(prompt::Delta) -> Result<()>,
     ) -> Result<Value> {
         Ok(self
             .generate_with_tools(messages, &Value::Null, limit, emit)?
@@ -164,7 +171,7 @@ impl Engine {
         messages: &Value,
         tools: &Value,
         limit: usize,
-        mut emit: impl FnMut(&str) -> Result<()>,
+        mut emit: impl FnMut(prompt::Delta) -> Result<()>,
     ) -> Result<(Value, Vec<Value>)> {
         let start = Instant::now();
         let rendered = prompt::render_tools(messages, tools)?;
@@ -253,8 +260,8 @@ impl Engine {
                 output.push(b"<|eot|>");
                 break;
             }
-            if let Some(s) = output.push(piece) {
-                emit(&s)?;
+            if let Some(delta) = output.push(piece) {
+                emit(delta)?;
             }
             if count >= budget {
                 break;
@@ -372,8 +379,10 @@ fn main() -> Result<()> {
             Ok(())
         }
         "ask" | "ask-file" => {
-            let usage = Engine::new(false)?.generate(&messages, 1024, |s| {
-                print!("{s}");
+            let usage = Engine::new(false)?.generate(&messages, 1024, |delta| {
+                if let prompt::Delta::Text(s) = delta {
+                    print!("{s}");
+                }
                 Ok(())
             })?;
             println!();

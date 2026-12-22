@@ -1,0 +1,17 @@
+2 msgs user      prompt 2147 cached 0 disk 0 out 75 acc/draft 63 84 ttft 15.76 prefill 138 dec 67.7 total 16.85 load 0 save 107
+4 msgs tool      prompt 3061 cached 2221 disk 0 out 90 acc/draft 64 182 ttft 6.26 prefill 134 dec 37.1 total 8.66 load 0 save 0
+6 msgs user      prompt 3172 cached 3150 disk 0 out 128 acc/draft 108 148 ttft 0.22 prefill 101 dec 69.9 total 2.04 load 0 save 0
+8 msgs tool      prompt 3332 cached 3299 disk 0 out 60 acc/draft 50 78 ttft 0.33 prefill 100 dec 64.2 total 1.25 load 0 save 0
+10 msgs tool      prompt 3439 cached 3391 disk 0 out 34 acc/draft 28 42 ttft 0.39 prefill 123 dec 60.8 total 0.93 load 0 save 0
+2 msgs user      prompt 2142 cached 870 disk 870 out 93 acc/draft 77 112 ttft 9.51 prefill 137 dec 62.6 total 10.98 load 86 save 102
+4 msgs tool      prompt 2361 cached 2187 disk 0 out 89 acc/draft 75 114 ttft 1.34 prefill 130 dec 65.5 total 2.68 load 0 save 0
+7 msgs tool      prompt 2504 cached 2449 disk 0 out 97 acc/draft 71 175 ttft 0.47 prefill 119 dec 41.2 total 2.79 load 0 save 0
+2 msgs user      prompt 2144 cached 2126 disk 2126 out 131 acc/draft 106 175 ttft 0.40 prefill 83 dec 56.9 total 2.68 load 80 save 0
+4 msgs tool      prompt 2294 cached 2274 disk 0 out 70 acc/draft 59 78 ttft 0.21 prefill 97 dec 71.7 total 1.17 load 0 save 0
+6 msgs tool      prompt 2517 cached 2363 disk 0 out 58 acc/draft 49 64 ttft 1.23 prefill 125 dec 76.4 total 1.98 load 0 save 0
+8 msgs tool      prompt 2633 cached 2574 disk 0 out 45 acc/draft 38 49 ttft 0.52 prefill 113 dec 69.7 total 1.16 load 0 save 0
+10 msgs tool      prompt 3404 cached 2677 disk 0 out 292 acc/draft 214 546 ttft 5.58 prefill 130 dec 39.2 total 13.00 load 0 save 0
+2 msgs user      prompt 2142 cached 870 disk 870 out 93 acc/draft 76 119 ttft 9.78 prefill 133 dec 57.4 total 11.38 load 80 save 102
+4 msgs tool      prompt 2360 cached 2187 disk 0 out 88 acc/draft 73 114 ttft 1.37 prefill 126 dec 62.2 total 2.77 load 0 save 0
+7 msgs tool      prompt 2503 cached 2447 disk 0 out 100 acc/draft 73 182 ttft 0.50 prefill 114 dec 37.8 total 3.11 load 0 save 0
+12 msgs user      prompt 3491 cached 3406 disk 3406 out 41 acc/draft 35 42 ttft 0.99 prefill 116 dec 71.9 total 1.55 load 259 save 0
