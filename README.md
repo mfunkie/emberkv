@@ -1,6 +1,6 @@
 # EmberKV
 
-This branch also includes [EmberKV Native](native/README.md), a standalone Rust and Metal backend. See the [speculative decoding benchmark](native/SPECULATION.md), the [Q4_K matrix benchmark](native/KERNELS.md), the [CPU and GPU benchmark](native/SYNC.md), the [fused Metal benchmark](native/FUSION.md) and the [earlier four-engine comparison](native/TUNING.md).
+This branch also includes [EmberKV Native](native/README.md), a standalone Rust and Metal backend. See the [long-context benchmark](native/LONG_CONTEXT.md), the [speculative decoding benchmark](native/SPECULATION.md), the [Q4_K matrix benchmark](native/KERNELS.md), the [CPU and GPU benchmark](native/SYNC.md), the [fused Metal benchmark](native/FUSION.md) and the [earlier four-engine comparison](native/TUNING.md).
 
 **A local inference engine for Meta Muse Glimmer 1.5 on Apple Silicon.**
 

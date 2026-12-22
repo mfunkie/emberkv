@@ -10,6 +10,7 @@ mod gpu;
 mod lookup;
 #[path = "../../src/prompt.rs"]
 mod prompt;
+mod residency;
 use anyhow::{anyhow, ensure, Result};
 use serde_json::{json, Value};
 use std::{env, path::Path, time::Instant};
@@ -116,6 +117,7 @@ impl Engine {
         mut emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<(Value, Vec<Value>)> {
         let start = Instant::now();
+        self.model.keep_resident();
         let text = prompt::render_tools(messages, tools)?;
         let enc = self
             .tokenizer
@@ -293,6 +295,7 @@ impl Engine {
             queued.extend(&verified[..=hits]);
             next = queued.pop_front().unwrap();
         }
+        self.model.keep_resident();
         // A one-token response may never submit a decode command.
         checkpoint.flush(&self.model, n, n);
         self.history.truncate(n + count - 1);

@@ -58,3 +58,158 @@ fn compare_draft_submissions() -> Result<()> {
     println!("paired_ms {}", serde_json::to_string(&samples)?);
     Ok(())
 }
+
+/// Cost of a verification pass by row count, and of a draft by noise block.
+/// Reports medians only. The adaptive width depends on this curve.
+#[test]
+#[ignore = "requires Glimmer weights and 20 GB of Metal memory"]
+fn pass_cost_curve() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut model = gpu::Model::new(&root.join(WEIGHTS), 8192, Some(&root.join(DRAFT_PATH)))?;
+    let ids: Vec<u32> = (0..600).map(|i| 1000 + i * 37 % 9000).collect();
+    model.reserve(1024, 0)?;
+    model.eval(&ids[..512], 0, 0)?;
+    let widths = [1, 2, 4, 6, 7, 8, 9, 10, 12, 14, 15, 16, 24, 32];
+    let mut target = vec![Vec::new(); widths.len()];
+    let mut draft = vec![Vec::new(); 16];
+    for round in 0..14 {
+        for (i, &n) in widths.iter().enumerate() {
+            let start = Instant::now();
+            model.eval(&ids[512..512 + n], 512, n)?;
+            if round >= 2 {
+                target[i].push(start.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        for n in [2, 4, 8, 12, 16] {
+            let start = Instant::now();
+            model
+                .draft
+                .as_ref()
+                .unwrap()
+                .propose(&model, 512, ids[512], n - 1, false)?;
+            if round >= 2 {
+                draft[n - 1].push(start.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+    }
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    for (n, v) in widths.iter().zip(&mut target) {
+        println!("target rows {n:2} {:.2} ms", median(v));
+    }
+    for n in [2, 4, 8, 12, 16] {
+        println!("draft rows {n:2} {:.2} ms", median(&mut draft[n - 1]));
+    }
+    Ok(())
+}
+
+/// Split a chained pass into encode, GPU and remaining wait time, and
+/// measure how an idle gap affects the next command.
+#[test]
+#[ignore = "requires Glimmer weights and 20 GB of Metal memory"]
+fn pass_overhead() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut model = gpu::Model::new(&root.join(WEIGHTS), 8192, Some(&root.join(DRAFT_PATH)))?;
+    let ids: Vec<u32> = (0..600).map(|i| 1000 + i * 37 % 9000).collect();
+    model.reserve(1024, 0)?;
+    model.eval(&ids[..512], 0, 0)?;
+    for gap in [0u64, 2000, 5000] {
+        if env::var_os("KEEP").is_some() {
+            model.keep_resident();
+        }
+        let mut rows = Vec::new();
+        for _ in 0..if gap == 0 { 24 } else { 4 } {
+            std::thread::sleep(std::time::Duration::from_millis(gap));
+            let start = Instant::now();
+            let mut batch = vec![ids[512]];
+            model.verify_draft(&mut batch, 512, 7, true, &mut Default::default())?;
+            let wall = start.elapsed().as_secs_f64() * 1e3;
+            let [encode, gpu] = gpu::PASS_TIMES.with(|t| t.get());
+            rows.push([wall, encode, gpu, wall - encode - gpu]);
+        }
+        let med: [f64; 4] = std::array::from_fn(|k| {
+            let mut v: Vec<_> = rows.iter().map(|r| r[k]).collect();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        });
+        println!(
+            "gap {gap:4} ms: wall {:.2} encode {:.2} gpu {:.2} other {:.2}",
+            med[0], med[1], med[2], med[3]
+        );
+    }
+    Ok(())
+}
+
+/// Rotate the release path (variant 0) with test variants on identical
+/// passes and report paired differences. Variant 1 uses a serial encoder.
+/// Variant 10 uses the pair kernel for target attention. VARIANTS is a comma-separated list,
+/// ROUNDS sets the sample count. ROWS=0 times a chained draft pass. Any other
+/// value times the target alone.
+#[test]
+#[ignore = "requires Glimmer weights and 20 GB of Metal memory"]
+fn paired_variants() -> Result<()> {
+    let setting = |key: &str, default: &str| env::var(key).unwrap_or(default.into());
+    let rounds: usize = setting("ROUNDS", "40").parse()?;
+    let rows: usize = setting("ROWS", "0").parse()?;
+    // Positions past the prompt use zeroed KV rows. Their cost is the same.
+    let pos: usize = setting("POS", "512").parse()?;
+    let mut variants = vec![0u32];
+    for v in setting("VARIANTS", "1").split(',') {
+        variants.push(v.parse()?);
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut model = gpu::Model::new(
+        &root.join(WEIGHTS),
+        (pos + 1024).max(8192),
+        Some(&root.join(DRAFT_PATH)),
+    )?;
+    let ids: Vec<u32> = (0..1200).map(|i| 1000 + i * 37 % 9000).collect();
+    model.reserve(pos + 1024, 0)?;
+    model.eval(&ids[..512], 0, 0)?;
+    let count = variants.len();
+    let mut times = vec![Vec::new(); count];
+    let mut mismatches = vec![0; count];
+    for round in 0..rounds + 3 {
+        let mut sample = vec![0.; count];
+        // Variant 0 runs at a rotating position. Compare outputs afterward.
+        let mut outputs = vec![Vec::new(); count];
+        for step in 0..count {
+            let k = (round + step) % count;
+            gpu::VARIANT.set(variants[k]);
+            let start = Instant::now();
+            outputs[k] = if rows == 0 {
+                let mut batch = vec![ids[512]];
+                model
+                    .verify_draft(&mut batch, pos, 7, true, &mut Default::default())?
+                    .1
+            } else {
+                model.eval(&ids[512..512 + rows], pos, 1)?
+            };
+            sample[k] = start.elapsed().as_secs_f64() * 1e3;
+        }
+        for k in 0..count {
+            mismatches[k] += usize::from(outputs[k] != outputs[0]);
+            if round >= 3 {
+                times[k].push(sample[k]);
+            }
+        }
+    }
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    for (k, v) in times.iter().enumerate() {
+        let delta: Vec<_> = v.iter().zip(&times[0]).map(|(a, b)| a - b).collect();
+        println!(
+            "pos {pos} rows {rows} variant {:3}: {:.2} ms, {:+.2} ms vs release, slower {}/{rounds}, output mismatches {}",
+            variants[k],
+            median(v.clone()),
+            median(delta.clone()),
+            delta.iter().filter(|d| **d > 0.).count(),
+            mismatches[k]
+        );
+    }
+    Ok(())
+}

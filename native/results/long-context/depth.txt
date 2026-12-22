@@ -1,0 +1,16 @@
+pos 512 rows 0 variant   0: 89.12 ms, +0.00 ms vs release, slower 0/10, output mismatches 0
+pos 512 rows 0 variant  10: 87.53 ms, -1.25 ms vs release, slower 0/10, output mismatches 0
+pos 512 rows 128 variant   0: 975.39 ms, +0.00 ms vs release, slower 0/3, output mismatches 0
+pos 512 rows 128 variant  10: 981.66 ms, +3.45 ms vs release, slower 3/3, output mismatches 0
+pos 8192 rows 0 variant   0: 98.03 ms, +0.00 ms vs release, slower 0/10, output mismatches 0
+pos 8192 rows 0 variant  10: 105.15 ms, +7.31 ms vs release, slower 10/10, output mismatches 0
+pos 8192 rows 128 variant   0: 1040.60 ms, +0.00 ms vs release, slower 0/3, output mismatches 0
+pos 8192 rows 128 variant  10: 1117.45 ms, +75.78 ms vs release, slower 3/3, output mismatches 0
+pos 32768 rows 0 variant   0: 105.70 ms, +0.00 ms vs release, slower 0/10, output mismatches 0
+pos 32768 rows 0 variant  10: 132.68 ms, +27.03 ms vs release, slower 10/10, output mismatches 0
+pos 32768 rows 128 variant   0: 1163.99 ms, +0.00 ms vs release, slower 0/3, output mismatches 0
+pos 32768 rows 128 variant  10: 1487.78 ms, +323.79 ms vs release, slower 3/3, output mismatches 0
+pos 100000 rows 0 variant   0: 126.71 ms, +0.00 ms vs release, slower 0/10, output mismatches 0
+pos 100000 rows 0 variant  10: 218.95 ms, +92.15 ms vs release, slower 10/10, output mismatches 0
+pos 100000 rows 128 variant   0: 1518.84 ms, +0.00 ms vs release, slower 0/3, output mismatches 0
+pos 100000 rows 128 variant  10: 2645.95 ms, +1127.11 ms vs release, slower 3/3, output mismatches 0

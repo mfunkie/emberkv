@@ -202,3 +202,246 @@ fn packed_attention_matches_separate_pack() -> Result<()> {
     }
     Ok(())
 }
+
+/// Compare the matrix kernel with a scalar softmax in FP64. Cover the global
+/// and sliding windows, the ring wrap, partial tiles and branch routes.
+#[test]
+fn tiled_attention_matches_scalar() -> Result<()> {
+    let gpu = Gpu::new()?;
+    let q = gpu.alloc(BATCH * 4096 * 4);
+    let gate = gpu.alloc(BATCH * 4096 * 4);
+    let routes = gpu.alloc(64);
+    init_f32(&q, BATCH * 4096, |i| sample(i, 3) * 3.);
+    init_f32(&gate, BATCH * 4096, |i| sample(i, 5) * 4.);
+    let rows = 60_016;
+    let (key, val) = (gpu.alloc(rows * 512), gpu.alloc(rows * 512));
+    // Every exact multiple of 1/128 below 8 has an FP16 representation.
+    let half = |i: usize, seed| (sample(i, seed) * 2. * 128.).round() / 128.;
+    for (buffer, seed) in [(&key, 11), (&val, 13)] {
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(buffer.contents().cast::<u16>(), rows * 256) };
+        for (i, x) in dst.iter_mut().enumerate() {
+            *x = half_bits(half(i, seed));
+        }
+    }
+    let tree = [0u32, 0, 1, 1, 10, 82, 11, 91];
+    for (n, pos, window, tree) in [
+        (8, 600, 0, [0; 8]),
+        (8, 603, 0, tree),
+        (5, 5100, 0, [0; 8]),
+        (8, 5190, 2048, tree),
+        (8, 4092, 2048, tree),
+        (8, 2043, 2048, [0; 8]),
+        (21, 2040, 2048, [0; 8]),
+        (128, 700, 0, [0; 8]),
+        (37, 4080, 2048, [0; 8]),
+        // Deep enough for the finest split of the keys.
+        (8, 60_003, 0, tree),
+    ] {
+        unsafe { routes.contents().cast::<[u32; 8]>().write(tree) };
+        unsafe { std::ptr::write_bytes(gpu.packed.contents().cast::<u8>(), 0x7b, BATCH * 8192) };
+        let c = gpu.queue.new_command_buffer();
+        let e = gpu.pass(c);
+        gpu.attention_tiles(e, [&q, &key, &val, &gate, &routes], [n, pos, window]);
+        e.end_encoding();
+        Gpu::finish(c)?;
+        let out = unsafe {
+            std::slice::from_raw_parts(gpu.packed.contents().cast::<u16>(), BATCH * 4096)
+        };
+        for row in 0..n.next_multiple_of(8) {
+            let route = tree[row % 8];
+            let depth = row - (route & 7) as usize;
+            let end = pos + depth + 1;
+            let start = if window > 0 {
+                end.saturating_sub(window)
+            } else {
+                0
+            };
+            for head in [0, 7, 16, 31] {
+                let index = |dim: usize| {
+                    let d = dim % 32;
+                    // Inverse of the q4k_pack layout: half4 holds c, c+1, c+4, c+5.
+                    let r = (d / 8) * 2 + (d % 4) / 2;
+                    let slot = (d % 2) + (d % 8 / 4) * 2;
+                    ((row / 8 * 8192 + (head * 4 + dim / 32) * 64 + r * 8 + row % 8) * 4) + slot
+                };
+                if row >= n {
+                    assert!(
+                        (0..128).all(|d| out[index(d)] == 0x7b7b),
+                        "wrote unused row {row}"
+                    );
+                    continue;
+                }
+                let scores: Vec<(usize, f64)> = (start..end)
+                    .map(|logical| {
+                        let back = (end - 1 - logical).min(7);
+                        let physical = logical + ((route >> (3 * back)) & 7) as usize;
+                        let slot = if window > 0 {
+                            physical % 4096
+                        } else {
+                            physical
+                        };
+                        let at = (slot * 2 + head / 16) * 128;
+                        let dot: f64 = (0..128)
+                            .map(|d| {
+                                f64::from(sample((row * 32 + head) * 128 + d, 3) * 3.)
+                                    * f64::from(half(at + d, 11))
+                            })
+                            .sum();
+                        (at, dot / 128f64.sqrt())
+                    })
+                    .collect();
+                let top = scores.iter().fold(f64::MIN, |a, s| a.max(s.1));
+                let total: f64 = scores.iter().map(|s| (s.1 - top).exp()).sum();
+                for dim in (0..128).step_by(5) {
+                    let mean: f64 = scores
+                        .iter()
+                        .map(|&(at, s)| (s - top).exp() * f64::from(half(at + dim, 13)))
+                        .sum::<f64>()
+                        / total;
+                    let g = f64::from(sample((row * 32 + head) * 128 + dim, 5) * 4.);
+                    let expected = mean / (1. + (-g).exp());
+                    let got = f64::from(half_value(out[index(dim)]));
+                    assert!(
+                        (got - expected).abs() < 2e-3,
+                        "n {n} pos {pos} window {window} row {row} head {head} dim {dim}: {got} vs {expected}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rows must match bit for bit wherever a pass starts. Otherwise the length
+/// of the last accepted draft could change a close token choice.
+#[test]
+fn tiled_attention_ignores_tile_alignment() -> Result<()> {
+    let gpu = Gpu::new()?;
+    let bytes = BATCH * 4096 * 4;
+    let [q, gate, shifted_q, shifted_gate] = [0; 4].map(|_| gpu.alloc(bytes));
+    let routes = gpu.alloc(64);
+    unsafe { std::ptr::write_bytes(routes.contents().cast::<u8>(), 0, 64) };
+    init_f32(&q, BATCH * 4096, |i| sample(i, 3) * 3.);
+    init_f32(&gate, BATCH * 4096, |i| sample(i, 5) * 4.);
+    let rows = 40_000;
+    let (key, val) = (gpu.alloc(rows * 512), gpu.alloc(rows * 512));
+    for (buffer, seed) in [(&key, 11), (&val, 13)] {
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(buffer.contents().cast::<u16>(), rows * 256) };
+        for (i, x) in dst.iter_mut().enumerate() {
+            *x = half_bits((sample(i, seed) * 2. * 128.).round() / 128.);
+        }
+    }
+    let run = |q: &Buffer, gate: &Buffer, pos, n, window| -> Result<Vec<[u16; 4]>> {
+        let c = gpu.queue.new_command_buffer();
+        let e = gpu.pass(c);
+        gpu.attention_tiles(e, [q, &key, &val, gate, &routes], [n, pos, window]);
+        e.end_encoding();
+        Gpu::finish(c)?;
+        let packed = gpu.packed.contents().cast::<[u16; 4]>();
+        let packed = unsafe { std::slice::from_raw_parts(packed, 4 * 8192) };
+        Ok(packed.to_vec())
+    };
+    for (pos, window) in [(700, 0), (4090, 2048), (2045, 2048), (38_000, 0)] {
+        let expected = run(&q, &gate, pos, 32, window)?;
+        for shift in 1..8 {
+            for (from, to) in [(&q, &shifted_q), (&gate, &shifted_gate)] {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        from.contents().cast::<f32>().add(shift * 4096),
+                        to.contents().cast::<f32>(),
+                        8 * 4096,
+                    )
+                };
+            }
+            let got = run(&shifted_q, &shifted_gate, pos + shift, 8, window)?;
+            for row in 0..8 {
+                let source = row + shift;
+                assert!(
+                    (0..1024)
+                        .all(|i| got[i * 8 + row]
+                            == expected[source / 8 * 8192 + i * 8 + source % 8]),
+                    "pos {pos} window {window} shift {shift} row {row}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn half_bits(x: f32) -> u16 {
+    if x == 0. {
+        return 0;
+    }
+    let bits = x.to_bits();
+    let exponent = ((bits >> 23) & 255) as i32 - 112;
+    assert!((1..31).contains(&exponent));
+    ((bits >> 16) & 0x8000) as u16 | (exponent as u16) << 10 | ((bits >> 13) & 1023) as u16
+}
+
+fn half_value(bits: u16) -> f32 {
+    let magnitude = match (bits >> 10) & 31 {
+        0 => f32::from(bits & 1023) * 2f32.powi(-24),
+        e => (1. + f32::from(bits & 1023) / 1024.) * 2f32.powi(i32::from(e) - 15),
+    };
+    if bits >> 15 == 1 {
+        -magnitude
+    } else {
+        magnitude
+    }
+}
+
+/// GPU time for attention over N tokens at POS, without model weights.
+#[test]
+#[ignore = "timing only"]
+fn attention_timing() -> Result<()> {
+    let gpu = Gpu::new()?;
+    let get = |k: &str, d: usize| std::env::var(k).map_or(d, |v| v.parse().unwrap());
+    let (n, pos, window) = (get("N", 8), get("POS", 32768), get("WINDOW", 0));
+    let q = gpu.alloc(BATCH * 4096 * 4);
+    let gate = gpu.alloc(BATCH * 4096 * 4);
+    let routes = gpu.alloc(64);
+    let rows = if window > 0 { 4096 } else { pos + n };
+    let (key, val) = (gpu.alloc(rows * 512), gpu.alloc(rows * 512));
+    for variant in std::env::var("VARIANTS")
+        .unwrap_or("10,0".into())
+        .split(',')
+    {
+        VARIANT.set(variant.parse()?);
+        let mut best = f64::MAX;
+        for _ in 0..12 {
+            let c = gpu.queue.new_command_buffer();
+            let e = gpu.pass(c);
+            for _ in 0..4 {
+                if Gpu::tiled_attention(pos + n, window) {
+                    gpu.attention_tiles(e, [&q, &key, &val, &gate, &routes], [n, pos, window]);
+                } else {
+                    gpu.run(
+                        e,
+                        "glimmer_attention_pair",
+                        &[&q, &key, &val, &gate, &gpu.packed, &routes],
+                        [n, pos, window, 1 | (1 << 31)],
+                        (16, n, 256),
+                    );
+                }
+            }
+            e.end_encoding();
+            Gpu::finish(c)?;
+            let span: f64 = unsafe {
+                let start: f64 = msg_send![c, GPUStartTime];
+                let end: f64 = msg_send![c, GPUEndTime];
+                end - start
+            };
+            best = best.min(span * 250.);
+        }
+        println!("n {n} pos {pos} window {window} variant {variant}: {best:.3} ms per layer");
+    }
+    for name in ["glimmer_attention_tile", "glimmer_attention_pair"] {
+        println!(
+            "{name}: max threads {}",
+            gpu.pipes[name].max_total_threads_per_threadgroup()
+        );
+    }
+    Ok(())
+}

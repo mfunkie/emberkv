@@ -445,3 +445,263 @@ kernel void glimmer_attention_prefill(
         result[index] = value;
     }
 }
+
+// Attention in tiles. Eight queries of one head meet eight keys at a time as
+// 8 x 8 matrix products. Two SIMD groups split the 128 dimensions of a head.
+// The smaller state per thread keeps more groups resident than a whole head.
+//
+// A row's result must not depend on where a draft tree places that row. Stage
+// one covers whole 16-key steps at absolute positions and stops at least
+// eight keys before the row's end, so it never sees the tile itself. Masked
+// keys add exact zeros. Stage two merges the shares and then visits the
+// remaining 8 to 23 keys of each row in logical order.
+//
+// Matrix element layout (as in project.metal): a lane holds row m and the
+// two adjacent columns t and t + 1.
+struct AttentionShare {
+    float2 numerator[16];
+    float anchor;
+    float denominator;
+};
+
+struct AttentionTiles {
+    uint tokens;
+    uint position;
+    uint window; // 0 for global
+    uint shares; // per token tile
+    uint segment; // steps per share segment, assigned round robin
+};
+
+constant constexpr float attention_empty = -1e30f;
+constant constexpr float attention_tile_scale = 0.08838834764831845f; // 1/sqrt(128)
+
+inline uint attention_row_start(uint end, uint window) {
+    return window > 0 && end > window ? end - window : 0;
+}
+
+// First key that stage two handles for a row.
+inline uint attention_tail(uint end) {
+    return end < 8 ? 0 : (end - 8) / 16 * 16;
+}
+
+// Combine a value from the four lanes that hold the same matrix row.
+inline float matrix_row_max(float x) {
+    x = max(x, simd_shuffle_xor(x, 1));
+    return max(x, simd_shuffle_xor(x, 8));
+}
+
+inline float matrix_row_sum(float x) {
+    x += simd_shuffle_xor(x, 1);
+    return x + simd_shuffle_xor(x, 8);
+}
+
+// Grid: (32 heads x shares, token tiles). Group: 64 threads.
+kernel void glimmer_attention_tile(
+    device const float *queries [[buffer(0)]],
+    device const half *key_cache [[buffer(1)]],
+    device const half *value_cache [[buffer(2)]],
+    device AttentionShare *shares [[buffer(3)]],
+    device const uint *routes [[buffer(4)]],
+    constant AttentionTiles &params [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint side [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint chunks = 2; // 8-key chunks per step and barrier
+    constexpr uint blocks = 8; // 8-column blocks per half head
+    const uint m = (lane / 16) * 4 + ((lane / 2) & 3);
+    const uint t = ((lane / 8) & 1) * 4 + (lane & 1) * 2;
+    const uint head = group.x % 32;
+    const uint kv_head = head / 16;
+    const uint share = group.x / 32;
+    const uint base = params.position + group.y * 8;
+    const uint row_end = base + m - (routes[m] & 7) + 1;
+    const uint row_start = attention_row_start(row_end, params.window);
+    const uint row_tail = attention_tail(row_end);
+
+    simdgroup_half8x8 query[blocks];
+    simdgroup_float8x8 numerator[blocks];
+    const uint row = min(group.y * 8 + m, params.tokens - 1);
+    device const float2 *q = reinterpret_cast<device const float2 *>(queries + (row * 32 + head) * 128 + side * 64);
+    #pragma unroll
+    for (uint d = 0; d < blocks; ++d) {
+        const half2 x = half2(q[d * 4 + t / 2] * attention_tile_scale);
+        query[d].thread_elements()[0] = x.x;
+        query[d].thread_elements()[1] = x.y;
+        numerator[d] = make_filled_simdgroup_matrix<float, 8, 8>(0);
+    }
+    float anchor = attention_empty;
+    float denominator = 0;
+
+    // The two halves of a head exchange partial scores. Alternate between two
+    // buffers, so one barrier publishes this step and protects the last one.
+    threadgroup float2 partial[2][2][chunks][32];
+    uint slot = 0;
+    const uint begin = attention_row_start(base + 1, params.window) / 16;
+    const uint end = base / 16; // the tail of the deepest possible row
+    const uint round = params.segment * params.shares;
+    for (uint origin = begin / round * round + share * params.segment; origin < end; origin += round) {
+        for (uint step = max(origin, begin); step < min(origin + params.segment, end); ++step) {
+            const uint first = step * 16;
+            half2 values[chunks][blocks];
+            float2 score[chunks];
+            #pragma unroll
+            for (uint c = 0; c < chunks; ++c) {
+                const uint chunk = params.window ? (first + c * 8) % 4096 : first + c * 8;
+                device const half *k = key_cache + ((chunk + t) * 2 + kv_head) * 128 + side * 64 + m;
+                device const half4 *v = reinterpret_cast<device const half4 *>(
+                    value_cache + ((chunk + m) * 2 + kv_head) * 128 + side * 64) + t / 4;
+
+                // Issue the value loads before the key products. The products
+                // then hide the latency. Adjacent lanes split pairs of
+                // 8-column blocks into full half4 loads and swap the halves
+                // they do not own.
+                #pragma unroll
+                for (uint d = 0; d < blocks; d += 2) {
+                    const half4 mine = v[(d + (lane & 1)) * 2];
+                    const half4 other = simd_shuffle_xor(mine, 1);
+                    values[c][d] = (lane & 1) ? other.zw : mine.xy;
+                    values[c][d + 1] = (lane & 1) ? mine.zw : other.xy;
+                }
+                simdgroup_float8x8 product = make_filled_simdgroup_matrix<float, 8, 8>(0);
+                #pragma unroll
+                for (uint d = 0; d < blocks; ++d) {
+                    simdgroup_half8x8 columns;
+                    columns.thread_elements()[0] = k[d * 8];
+                    columns.thread_elements()[1] = k[d * 8 + 256];
+                    simdgroup_multiply_accumulate(product, query[d], columns, product);
+                }
+                score[c] = float2(product.thread_elements()[0], product.thread_elements()[1]);
+                partial[slot][side][c][lane] = score[c];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float peak = -INFINITY;
+            #pragma unroll
+            for (uint c = 0; c < chunks; ++c) {
+                // Add the halves in a fixed order. Both sides need equal bits.
+                score[c] = partial[slot][0][c][lane] + partial[slot][1][c][lane];
+                const uint2 keys = first + c * 8 + uint2(t, t + 1);
+                score[c] = select(float2(-INFINITY), score[c], keys >= row_start && keys < row_tail);
+                peak = max(peak, max(score[c].x, score[c].y));
+            }
+            slot ^= 1;
+            peak = matrix_row_max(peak);
+            if (simd_any(peak > anchor)) {
+                const float retain = peak > anchor ? fast::exp(anchor - peak) : 1.0f;
+                denominator *= retain;
+                #pragma unroll
+                for (uint d = 0; d < blocks; ++d) {
+                    numerator[d].thread_elements()[0] *= retain;
+                    numerator[d].thread_elements()[1] *= retain;
+                }
+                anchor = max(anchor, peak);
+            }
+            #pragma unroll
+            for (uint c = 0; c < chunks; ++c) {
+                const float2 mass = fast::exp(score[c] - anchor);
+                denominator += mass.x + mass.y;
+                simdgroup_float8x8 weight;
+                weight.thread_elements()[0] = mass.x;
+                weight.thread_elements()[1] = mass.y;
+                #pragma unroll
+                for (uint d = 0; d < blocks; ++d) {
+                    simdgroup_half8x8 value;
+                    value.thread_elements()[0] = values[c][d].x;
+                    value.thread_elements()[1] = values[c][d].y;
+                    simdgroup_multiply_accumulate(numerator[d], weight, value, numerator[d]);
+                }
+            }
+        }
+    }
+
+    device AttentionShare &out = shares[((group.y * params.shares + share) * 32 + head) * 32 + lane];
+    #pragma unroll
+    for (uint d = 0; d < blocks; ++d)
+        out.numerator[side * blocks + d] = float2(numerator[d].thread_elements()[0], numerator[d].thread_elements()[1]);
+    const float total = matrix_row_sum(denominator);
+    if (side == 0) {
+        out.anchor = anchor;
+        out.denominator = total;
+    }
+}
+
+// Grid: (32 heads, token tiles). Group: one SIMD group. Applies the gate and
+// writes the packed layout of q4k_pack.
+kernel void glimmer_attention_merge(
+    device const float *queries [[buffer(0)]],
+    device const half2 *key_cache [[buffer(1)]],
+    device const half2 *value_cache [[buffer(2)]],
+    device const AttentionShare *shares [[buffer(3)]],
+    device const uint *routes [[buffer(4)]],
+    device const float *gate [[buffer(5)]],
+    device half4 *packed [[buffer(6)]],
+    constant AttentionTiles &params [[buffer(7)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint m = (lane / 16) * 4 + ((lane / 2) & 3);
+    const uint t = ((lane / 8) & 1) * 4 + (lane & 1) * 2;
+    const uint head = group.x;
+    const uint token = group.y * 8 + m;
+    const bool live = token < params.tokens;
+    const uint row = (min(token, params.tokens - 1) * 32 + head) * 128;
+    device const AttentionShare *mine = shares + (group.y * params.shares * 32 + head) * 32 + lane;
+    constexpr uint stride = 32 * 32;
+
+    float anchor = attention_empty;
+    for (uint s = 0; s < params.shares; ++s) anchor = max(anchor, mine[s * stride].anchor);
+    float total = 0;
+    float2 sum[16] = {};
+    for (uint s = 0; s < params.shares; ++s) {
+        device const AttentionShare &part = mine[s * stride];
+        const float scale = fast::exp(part.anchor - anchor);
+        total += part.denominator * scale;
+        #pragma unroll
+        for (uint d = 0; d < 16; ++d) sum[d] += part.numerator[d] * scale;
+    }
+
+    device const float2 *q = reinterpret_cast<device const float2 *>(queries + row) + t / 2;
+    float2 query[16];
+    #pragma unroll
+    for (uint d = 0; d < 16; ++d) query[d] = q[d * 4] * attention_tile_scale;
+    const uint route = routes[m];
+    const uint end = params.position + group.y * 8 + m - (route & 7) + 1;
+    const uint start = max(attention_row_start(end, params.window), attention_tail(end));
+    for (uint i = 0; i < 24; ++i) {
+        const bool valid = live && start + i < end;
+        if (!simd_any(valid)) break;
+        const uint key = min(start + i, end - 1);
+        // Route fields map the last logical positions to physical rows.
+        uint physical = key + ((route >> (3 * min(end - 1 - key, 7u))) & 7);
+        if (!live) physical = params.position;
+        const uint index = (((params.window ? physical % 4096 : physical) * 2 + head / 16) * 128 + t) / 2;
+        float score = 0;
+        float2 value[16];
+        #pragma unroll
+        for (uint d = 0; d < 16; ++d) {
+            score += dot(query[d], float2(key_cache[index + d * 4]));
+            value[d] = float2(value_cache[index + d * 4]);
+        }
+        score = matrix_row_sum(score);
+        const bool raise = valid && score > anchor;
+        const float decay = fast::exp(-abs(score - anchor));
+        const float retain = raise ? decay : 1.0f;
+        const float mass = valid ? (raise ? 1.0f : decay) : 0.0f;
+        total = total * retain + mass;
+        #pragma unroll
+        for (uint d = 0; d < 16; ++d) sum[d] = sum[d] * retain + value[d] * mass;
+        anchor = raise ? score : anchor;
+    }
+
+    device const float2 *g = reinterpret_cast<device const float2 *>(gate + row) + t / 2;
+    #pragma unroll
+    for (uint d = 0; d < 16; ++d) {
+        const float2 x = sum[d] / total / (1.0f + exp(-g[d * 4]));
+        const float2 other = simd_shuffle_xor(x, 8);
+        if (live && t < 4) {
+            packed[group.y * 8192 + (head * 4 + d / 4) * 64 + ((d % 4) * 2 + t / 2) * 8 + m] =
+                half4(half2(x), half2(other));
+        }
+    }
+}

@@ -2,7 +2,7 @@
 
 This experimental Rust executable runs the Glimmer 1.5 30B Q4_K model on Apple Silicon. It reads the same GGUF files as EmberKV. Its production path uses no llama.cpp, ggml or C++ bridge. Rust schedules Metal commands directly. The separate test oracle uses llama.cpp.
 
-[Speculative decoding benchmark](SPECULATION.md) · [Q4_K matrix benchmark](KERNELS.md) · [CPU and GPU benchmark](SYNC.md) · [Fused Metal benchmark](FUSION.md) · [Previous Apple Silicon benchmark](SILICON.md) · [Earlier Metal benchmark](TUNING.md) · [Initial results](RESULTS.md) · [Model and project credits](../CREDITS.md)
+[Long-context benchmark](LONG_CONTEXT.md) · [Speculative decoding benchmark](SPECULATION.md) · [Q4_K matrix benchmark](KERNELS.md) · [CPU and GPU benchmark](SYNC.md) · [Fused Metal benchmark](FUSION.md) · [Previous Apple Silicon benchmark](SILICON.md) · [Earlier Metal benchmark](TUNING.md) · [Initial results](RESULTS.md) · [Model and project credits](../CREDITS.md)
 
 ## Start from the repository root
 

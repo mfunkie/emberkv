@@ -257,7 +257,7 @@ impl Draft {
         let n = count + 1;
         objc::rc::autoreleasepool(|| {
             let command = model.gpu.queue.new_command_buffer();
-            let encoder = command.new_compute_command_encoder();
+            let encoder = model.gpu.pass(command);
             self.encode(model, encoder, pos, last, n);
             encoder.end_encoding();
             Gpu::finish(command)?;
@@ -322,10 +322,10 @@ impl Draft {
             self.cache_attention(gpu, encoder, layer, pos, n, (32, &model.layout));
             gpu.run(
                 encoder,
-                "draft_attention",
+                "draft_attention_pair",
                 &[&self.query, &layer.key, &layer.val, &self.attention],
                 [n, pos, 0, 0],
-                (32, n, 128),
+                (16, n, 128),
             );
             gpu.mm(
                 encoder,

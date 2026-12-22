@@ -16,3 +16,7 @@ tiny_http="0.12"
 minijinja={version="2",features=["json","builtins"]}
 minijinja-contrib={version="2",features=["pycompat"]}
 chrono="0.4"
+
+# objc 0.2 macros test for a feature that no crate declares.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cargo-clippy"))'] }

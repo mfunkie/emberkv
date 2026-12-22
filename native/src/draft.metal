@@ -116,6 +116,86 @@ kernel void draft_attention(
     }
 }
 
+// Two query heads share each key and value load. The arithmetic matches
+// draft_attention exactly. Grid: (16 head pairs, rows). Group: 128 threads.
+inline void draft_attention_update(
+    float score,
+    float4 value,
+    thread float &maximum,
+    thread float &denominator,
+    thread float4 &numerator
+) {
+    const float next_maximum = max(maximum, score);
+    const float retain = exp(maximum - next_maximum);
+    const float add = exp(score - next_maximum);
+    numerator = numerator * retain + value * add;
+    denominator = denominator * retain + add;
+    maximum = next_maximum;
+}
+
+kernel void draft_attention_pair(
+    device const float4 *queries [[buffer(0)]],
+    device const half4 *key_cache [[buffer(1)]],
+    device const half4 *value_cache [[buffer(2)]],
+    device float4 *result [[buffer(3)]],
+    constant uint4 &params [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint partition [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float maxima[2][4];
+    threadgroup float denominators[2][4];
+    threadgroup float4 numerators[2][4][32];
+    const uint position = params.y + group.y;
+    const uint end = params.y + params.x;
+    const uint start = position + 1 > 2048 ? position + 1 - 2048 : 0;
+    const uint query_index = (group.y * 32 + group.x * 2) * 32 + lane;
+    const uint kv_head = group.x / 2;
+    const float4 query0 = queries[query_index] * 0.08838834764831845f;
+    const float4 query1 = queries[query_index + 32] * 0.08838834764831845f;
+
+    float maximum0 = -INFINITY;
+    float maximum1 = -INFINITY;
+    float denominator0 = 0.0f;
+    float denominator1 = 0.0f;
+    float4 numerator0(0.0f);
+    float4 numerator1(0.0f);
+    for (uint key = start + partition; key < end; key += 4) {
+        const uint index = ((key % 4096) * 8 + kv_head) * 32 + lane;
+        const float4 cached_key = float4(key_cache[index]);
+        const float4 cached_value = float4(value_cache[index]);
+        const float score0 = simd_sum(dot(query0, cached_key));
+        const float score1 = simd_sum(dot(query1, cached_key));
+        draft_attention_update(score0, cached_value, maximum0, denominator0, numerator0);
+        draft_attention_update(score1, cached_value, maximum1, denominator1, numerator1);
+    }
+
+    if (lane == 0) {
+        maxima[0][partition] = maximum0;
+        maxima[1][partition] = maximum1;
+        denominators[0][partition] = denominator0;
+        denominators[1][partition] = denominator1;
+    }
+    numerators[0][partition][lane] = numerator0;
+    numerators[1][partition][lane] = numerator1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // The first two SIMD groups merge the four partitions for one head each.
+    if (partition < 2) {
+        const uint head = partition;
+        const float joint_maximum = max(max(maxima[head][0], maxima[head][1]),
+                                        max(maxima[head][2], maxima[head][3]));
+        float joint_denominator = 0.0f;
+        float4 joint_numerator(0.0f);
+        for (uint i = 0; i < 4; ++i) {
+            const float scale = exp(maxima[head][i] - joint_maximum);
+            joint_denominator += denominators[head][i] * scale;
+            joint_numerator += numerators[head][i][lane] * scale;
+        }
+        result[query_index + head * 32] = joint_numerator / joint_denominator;
+    }
+}
+
 // params.x selects the input-side or output-side coefficients.
 // Each filter has two taps. Position zero has no preceding row.
 kernel void draft_conv(
