@@ -676,6 +676,11 @@ impl Model {
             self.argmax.read(outputs)
         })
     }
+    /// The logits of the first output row of the last batch.
+    pub fn logits(&self) -> &[f32] {
+        // The caller of `forward` has waited for the GPU.
+        unsafe { std::slice::from_raw_parts(self.logits.contents().cast(), VOC) }
+    }
     // Draft and target share one serial encoder. The selector writes both
     // token IDs and logical positions before the target reads either buffer.
     pub fn verify_draft(

@@ -8,6 +8,7 @@ mod gguf;
 mod gpu;
 #[path = "../../src/lookup.rs"]
 mod lookup;
+mod loops;
 #[path = "../../src/prompt.rs"]
 mod prompt;
 mod residency;
@@ -370,8 +371,10 @@ impl Engine {
         let tree = self.width == 7 && env::var("DRAFT_TREE").as_deref() != Ok("0");
         let chained = env::var("GPU_DRAFT").as_deref() != Ok("0");
         let (mut alternatives, mut rescued) = (0, 0);
+        let mut loops = loops::Loops::default();
         while count < budget {
             count += 1;
+            loops.push(next);
             if trace_ids {
                 eprint!("{next} ");
             }
@@ -393,7 +396,7 @@ impl Engine {
             let pos = self.history.len();
             let width = self.width.min(budget - count - 1);
             let mut batch = vec![next];
-            if reuse && budget > count + 1 {
+            if reuse && budget > count + 1 && !loops.leaving() {
                 seen.extend(self.history[seen.len()..].iter().map(|&t| t as i32));
                 let mut candidates = [0; 31];
                 let cap = lookup_width.min(budget - count - 1);
@@ -401,7 +404,7 @@ impl Engine {
                 batch.extend(candidates[..len].iter().map(|&t| t as u32));
             }
             let from_lookup = batch.len() > 1;
-            let width = if from_lookup || self.model.draft.is_none() {
+            let width = if from_lookup || self.model.draft.is_none() || loops.leaving() {
                 0
             } else if adapt {
                 adaptive.limit(width)
@@ -451,6 +454,9 @@ impl Engine {
                 };
             } else if adapt {
                 adaptive.record(hits, batch.len() - 1);
+            }
+            if loops.leaving() {
+                verified[0] = loops.choose(verified[0], self.model.logits());
             }
             queued.extend(&verified[..=hits]);
             next = queued.pop_front().unwrap();
