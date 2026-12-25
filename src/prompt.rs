@@ -108,6 +108,9 @@ pub fn render_tools(messages: &Value, tools: &Value) -> Result<String> {
 pub enum Delta {
     Thought(String),
     Text(String),
+    /// Nothing to show yet, but the engine is still working. Without a sign of
+    /// life, clients drop a connection that stays silent for some minutes.
+    Working,
 }
 
 #[derive(Default)]
@@ -120,6 +123,8 @@ pub struct Output {
     // current frame has started to add to it.
     seen: [bool; 2],
     open: bool,
+    // Pieces of the current tool call, which the client gets at the end.
+    unseen: usize,
 }
 impl Output {
     // Glimmer emits multiple recipient frames. As in Meta's server, "self" is
@@ -169,7 +174,8 @@ impl Output {
             Some("user" | "commentary") => false,
             Some(_) => {
                 self.bytes.extend_from_slice(piece);
-                return None;
+                self.unseen += 1;
+                return self.unseen.is_multiple_of(32).then_some(Delta::Working);
             }
             None => {
                 // Preserve one byte beyond the maximum to distinguish overflow.
@@ -383,7 +389,7 @@ fn replies_render_back_to_the_generated_tokens() {
         match out.push(piece.as_bytes()) {
             Some(Delta::Thought(s)) => thought.push_str(&s),
             Some(Delta::Text(s)) => text.push_str(&s),
-            None => {}
+            None | Some(Delta::Working) => {}
         }
     }
     assert_eq!(
@@ -450,4 +456,15 @@ fn a_cache_mark_selects_the_start_of_the_prompt() {
     assert!(marked_prefix(&text, &plain, &read_tool())
         .unwrap()
         .is_none());
+}
+
+#[test]
+fn long_tool_calls_show_signs_of_life() {
+    let mut out = Output::default();
+    out.push(b" to=write");
+    out.push(b"<|message|>");
+    let signs = (0..100).filter(|_| out.push(b"x") == Some(Delta::Working));
+    assert_eq!(signs.count(), 3);
+    out.push(b"<|eom|>");
+    assert_eq!(out.frames[0].len(), 100);
 }

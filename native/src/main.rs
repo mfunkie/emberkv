@@ -24,6 +24,8 @@ const WEIGHTS: &str = "weights/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
 const DRAFT_PATH: &str = "weights/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
 const TOK: &str =
     ".venv/lib/python3.12/site-packages/muse_inference/tokenizers/glimmer_1_5/tokenizer.json";
+// How often to tell the client that the engine is still reading a long prompt.
+const SIGN_OF_LIFE: Duration = Duration::from_secs(15);
 /// Write a conversation to disk after a pause this long. A tool loop seldom
 /// pauses that long, so it does not write a snapshot for every tool result.
 const SAVE_DELAY: Duration = Duration::from_secs(3);
@@ -316,6 +318,7 @@ impl Engine {
                 }
             }
         }
+        let mut sign = Instant::now();
         for chunk in ids[self.history.len()..].chunks(gpu::PREFILL) {
             let pos = self.history.len();
             self.reuse_floor = self
@@ -330,6 +333,10 @@ impl Engine {
             let end = self.history.len();
             if end < n {
                 checkpoint.flush(&self.model, end, end);
+                if sign.elapsed() >= SIGN_OF_LIFE {
+                    emit(prompt::Delta::Working)?;
+                    sign = Instant::now();
+                }
             }
             if let Some(&t) = out.first() {
                 next = Some(t)

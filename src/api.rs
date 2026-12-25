@@ -102,6 +102,7 @@ fn handle(mut request: Request, engine: &mut crate::Engine) -> Result<()> {
             match delta {
                 Delta::Text(text) => content.push_str(&text),
                 Delta::Thought(text) => reasoning.push_str(&text),
+                Delta::Working => {}
             }
             Ok(())
         },
@@ -399,11 +400,14 @@ fn stream(request: Request, engine: &mut crate::Engine, completion: &Completion)
         &completion.tools,
         completion.limit,
         |delta| {
+            let writer = stream_writer(&mut request, &mut writer, completion)?;
             let delta = match delta {
                 Delta::Text(text) => json!({"content": text}),
                 Delta::Thought(text) => json!({"reasoning_content": text}),
+                // A comment, which clients ignore. If the client has left, the
+                // write fails and ends the generation.
+                Delta::Working => return write_chunk(writer, b": working\n\n"),
             };
-            let writer = stream_writer(&mut request, &mut writer, completion)?;
             send_event(
                 writer,
                 &completion.chunk(json!([{
