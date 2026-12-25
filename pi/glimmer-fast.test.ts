@@ -74,8 +74,21 @@ test("also applies without tools", () => {
   assert.equal(send(payload).messages[0].content, "Be concise.");
 });
 
+test("turns Pi's thinking level into Glimmer's reasoning strength", () => {
+  const low = send(request("/code/a"));
+  for (const [reasoning_effort, strength] of [["medium", 32], ["high", 256], ["xhigh", 512]]) {
+    const { messages, ...rest } = send({ ...request("/code/a"), reasoning_effort });
+    assert.equal(messages[0].content, `Be concise.\n\nReasoning strength: ${strength}.`);
+    assert.deepEqual(messages.slice(1), low.messages.slice(1));
+    assert.deepEqual(rest, { tools });
+  }
+  assert.deepEqual(send({ ...request("/code/a"), reasoning_effort: "low" }), low);
+  const summary = [{ role: "system", content: "Summarize." }, { role: "user", content: "Hi" }];
+  assert.equal(send({ messages: summary, reasoning_effort: "xhigh" }).messages[0].content, "Summarize.\n\nReasoning strength: 512.");
+});
+
 test("leaves other requests alone", () => {
-  const other = request("/code/a");
+  const other = { ...request("/code/a"), reasoning_effort: "xhigh" };
   assert.equal(send(other, { provider: "openrouter", id: "x" }), other);
   for (const messages of [
     [{ role: "user", content: "Hi" }],

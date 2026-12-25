@@ -41,8 +41,11 @@ profile["baseUrl"] = url
 model = profile["models"][0]
 label = "EmberKV Native" if native else "Rust KV" if rust else "Local"
 model["name"] = f"Muse Glimmer 1.5 30B ({label})"
-model["reasoning"] = not rust
-model.setdefault("compat", {})["supportsReasoningEffort"] = not rust
+# Pi's thinking levels. The extension pi/glimmer-fast.ts passes them on to the engine.
+model["reasoning"] = True
+model["thinkingLevelMap"] = {"off": None, "minimal": None, "low": "low", "medium": "medium",
+                             "high": "high", "xhigh": "xhigh", "max": None}
+model.setdefault("compat", {})["supportsReasoningEffort"] = True
 path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as out:
     json.dump(data, out, indent=2)

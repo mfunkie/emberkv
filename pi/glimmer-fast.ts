@@ -44,6 +44,17 @@ function moveProject(payload) {
   return { ...payload, messages: moved };
 }
 
+// The strengths in Meta's template. The engine uses 8 ("low") unless the prompt names another.
+const STRENGTH = { medium: 32, high: 256, xhigh: 512 };
+
+function setStrength({ reasoning_effort, ...payload }) {
+  const strength = STRENGTH[reasoning_effort];
+  const [system, ...rest] = payload.messages ?? [];
+  if (!strength || system?.role !== "system" || typeof system.content !== "string") return payload;
+  const content = `${system.content}\n\nReasoning strength: ${strength}.`;
+  return { ...payload, messages: [{ ...system, content }, ...rest] };
+}
+
 // Keep Pi's sandbox and permission handlers active. Limit only the API payload.
 const core = new Set(["read","edit","write","bash","grep","find","ls","ask_question"]);
 export default function(pi) {
@@ -67,7 +78,7 @@ export default function(pi) {
   });
   pi.on("before_provider_request", ({payload:original},ctx) => {
     if (ctx.model?.provider !== "muse-inference" || ctx.model.id !== "glimmer_1_5") return;
-    const payload=moveProject(original);
+    const payload=setStrength(moveProject(original));
     if (full || !payload.tools?.length) return payload;
     if (payload.tool_choice && typeof payload.tool_choice === "object") return payload;
     const tools=payload.tools.filter(t=>core.has(t.function?.name));

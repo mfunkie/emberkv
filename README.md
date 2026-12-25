@@ -77,6 +77,8 @@ For llama.cpp, start `./run-kv serve`. With [Pi](https://github.com/earendil-wor
 
 The script checks the server and updates the local Glimmer profile in `~/.pi/agent/models.json`. It preserves other providers and the global default. In T3 Code, select Pi in a new session. Choose `muse-inference/glimmer_1_5`. Pi controls tool execution and permissions.
 
+Glimmer has four reasoning levels: `low`, `medium`, `high` and `xhigh`. In Pi, press Shift+Tab or use `/thinking` to change the level, or start with `pi --thinking xhigh`. This needs the extension [`pi/glimmer-fast.ts`](pi/glimmer-fast.ts) in `~/.pi/agent/extensions`. To choose the level that new chats start with, set `modelThinkingLevels` in `~/.pi/agent/settings.json`, for example `{"muse-inference/glimmer_1_5": "low"}`. A change of level in the middle of a chat makes the engine read that chat again.
+
 ## Credits and license
 
 Mark Funk developed EmberKV with assistance from OpenAI Codex. [Eriskii’s inkling-ikv](https://github.com/Eriskii/inkling-ikv) inspired the persistent cache. [erisinky](https://github.com/Eriskii/erisinky) inspired the prompt lookup experiments.
