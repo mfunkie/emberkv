@@ -1,0 +1,1 @@
+Implement the template renderer in Template.swift according to SPEC.md, using only the standard library and Foundation. Keep the public API. You can compile with `swiftc -module-cache-path .cache Template.swift main.swift -o demo`; main.swift is a small demo that you may change. Test the edge cases of the spec before you finish.

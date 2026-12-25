@@ -1,6 +1,6 @@
 # EmberKV
 
-This repository also includes [EmberKV Native](native/README.md), a standalone Rust and Metal backend. See the [Pi session benchmark](native/PI_SESSIONS.md), the [long-context benchmark](native/LONG_CONTEXT.md), the [speculative decoding benchmark](native/SPECULATION.md), the [Q4_K matrix benchmark](native/KERNELS.md), the [CPU and GPU benchmark](native/SYNC.md), the [fused Metal benchmark](native/FUSION.md) and the [earlier four-engine comparison](native/TUNING.md).
+This repository also includes [EmberKV Native](native/README.md), a standalone Rust and Metal backend. See the [coding tasks](bench/coding/README.md) for a comparison of reasoning levels and models, the [Pi session benchmark](native/PI_SESSIONS.md), the [long-context benchmark](native/LONG_CONTEXT.md), the [speculative decoding benchmark](native/SPECULATION.md), the [Q4_K matrix benchmark](native/KERNELS.md), the [CPU and GPU benchmark](native/SYNC.md), the [fused Metal benchmark](native/FUSION.md) and the [earlier four-engine comparison](native/TUNING.md).
 
 **A local inference engine for Meta Muse Glimmer 1.5 on Apple Silicon.**
 

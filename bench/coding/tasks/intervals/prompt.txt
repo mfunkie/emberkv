@@ -1,0 +1,1 @@
+Implement the IntervalMap in src/lib.rs. The doc comments are the specification. Use only the standard library, keep the public signatures, add your own tests and make sure `cargo test` passes before you finish.

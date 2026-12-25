@@ -1,0 +1,7 @@
+Users of the job queue in queue.js report these problems:
+- Now and then more jobs run at once than the limit allows.
+- A queue sometimes stops: jobs are waiting, nothing is running, and nothing ever starts.
+- drain() sometimes returns while a job still has retries left, and sometimes never returns.
+- Aborted jobs still run, and long-running processes slowly leak memory through abort signals.
+- Jobs with the same priority do not always run in the order they were added.
+The comments in queue.js describe the intended behaviour and are right. Find and fix the causes, not only the symptoms, and keep the public API. Add regression tests to test/queue.test.js and make sure `node --test` passes.

@@ -1,0 +1,71 @@
+model	level	round	task	passed	total	seconds	output_tokens	note
+Glimmer 1.5	low	1	queue	19	19	163	6075	
+Glimmer 1.5	low	1	refunds	11	11	125	4932	
+Glimmer 1.5	low	1	cron	10	11	166	6562	
+Glimmer 1.5	low	1	intervals	2	9	131	5365	
+Glimmer 1.5	low	1	mustache	6	10	441	16375	
+Glimmer 1.5	low	1	sheet	13	14	234	9690	
+Glimmer 1.5	xhigh	1	queue	19	19	599	20367	
+Glimmer 1.5	xhigh	1	refunds	11	11	368	13457	
+Glimmer 1.5	xhigh	1	cron	11	11	1093	35695	
+Glimmer 1.5	xhigh	1	intervals	9	9	512	18622	
+Glimmer 1.5	xhigh	1	mustache	10	10	1202	41739	time limit
+Qwen4-35B-A3B	xhigh	1	queue	11	19	1202	31571	time limit
+Qwen4-35B-A3B	xhigh	1	refunds	11	11	393	24887	
+Qwen4-35B-A3B	xhigh	1	cron	5	11	1202	50828	time limit
+Qwen4-35B-A3B	xhigh	1	intervals	0	9	563	33221	output limit
+Qwen4-35B-A3B	xhigh	1	mustache	0	10	1202	65654	time limit
+Qwen4-35B-A3B	xhigh	1	sheet	11	14	1202	69790	time limit
+Glimmer 1.5	xhigh	1	sheet	14	14	1138	40565	
+Glimmer 1.5	high	1	intervals	8	9	600	21613	
+Glimmer 1.5	high	1	mustache	10	10	1202	37643	time limit
+Glimmer 1.5	high	1	cron	10	11	1202	19425	connection lost; repeated
+Qwen4-35B-A3B	high	1	queue	18	19	1202	12434	time limit
+Qwen4-35B-A3B	high	1	refunds	11	11	298	19052	
+Qwen4-35B-A3B	high	1	cron	10	11	909	48426	
+Qwen4-35B-A3B	high	1	intervals	9	9	488	29110	
+Qwen4-35B-A3B	high	1	mustache	8	10	1163	58501	
+Qwen4-35B-A3B	high	1	sheet	13	14	997	55682	
+Qwen4-35B-A3B	low	1	queue	2	19	1202	20959	time limit
+Qwen4-35B-A3B	low	1	refunds	11	11	228	14207	
+Qwen4-35B-A3B	low	1	cron	9	11	1202	60016	time limit
+Qwen4-35B-A3B	low	1	intervals	6	9	278	17804	
+Qwen4-35B-A3B	low	1	mustache	7	10	970	53166	
+Qwen4-35B-A3B	low	1	sheet	13	14	841	46684	
+Glimmer 1.5	medium	1	queue	19	19	260	9182	
+Glimmer 1.5	medium	1	refunds	11	11	218	8088	
+Glimmer 1.5	medium	1	cron	10	11	895	42445	output limit
+Glimmer 1.5	medium	1	intervals	9	9	316	12123	
+Glimmer 1.5	medium	1	mustache	10	10	827	24918	
+Glimmer 1.5	medium	1	sheet	13	14	607	22821	
+Glimmer 1.5	high	1	queue	19	19	390	13723	
+Glimmer 1.5	high	1	refunds	11	11	326	11920	
+Glimmer 1.5	high	1	sheet	14	14	1169	40547	
+Glimmer 1.5	high	1	cron	11	11	773	27148	
+Glimmer 1.5	low	2	queue	19	19	135	5135	
+Glimmer 1.5	low	2	refunds	11	11	144	5832	
+Glimmer 1.5	low	2	cron	10	11	175	6316	
+Glimmer 1.5	low	2	intervals	1	9	173	6861	
+Glimmer 1.5	low	2	mustache	7	10	344	13632	
+Glimmer 1.5	low	2	sheet	13	14	213	8768	
+Glimmer 1.5	xhigh	2	queue	19	19	622	21668	
+Glimmer 1.5	xhigh	2	refunds	11	11	373	13444	
+Glimmer 1.5	xhigh	2	intervals	9	9	439	16113	
+Glimmer 1.5	xhigh	2	cron	10	11	900	29203	
+Glimmer 1.5	xhigh	2	mustache	5	10	1202	35227	time limit
+Glimmer 1.5	xhigh	2	sheet	13	14	1090	37683	
+Qwen4-35B-A3B	xhigh	2	intervals	3	9	1202	63968	time limit
+Qwen4-35B-A3B	xhigh	2	queue	16	19	1202	41816	time limit
+Qwen4-35B-A3B	xhigh	2	cron	0	11	1202	68974	time limit
+Qwen4-35B-A3B	high	2	queue	19	19	1202	29706	time limit
+Qwen4-35B-A3B	high	2	refunds	11	11	306	19036	
+Qwen4-35B-A3B	high	2	cron	11	11	887	50381	
+Qwen4-35B-A3B	high	2	intervals	2	9	577	34431	
+Qwen4-35B-A3B	high	2	mustache	9	10	1202	66610	time limit
+Qwen4-35B-A3B	high	2	sheet	13	14	1104	60837	
+Glimmer 1.5	medium	2	queue	19	19	272	9772	
+Glimmer 1.5	medium	2	refunds	11	11	208	8023	
+Glimmer 1.5	medium	2	cron	10	11	384	13541	
+Glimmer 1.5	medium	2	intervals	6	9	287	10914	
+Glimmer 1.5	medium	2	mustache	10	10	576	20720	
+Glimmer 1.5	medium	2	sheet	13	14	485	17614	

@@ -1,0 +1,1 @@
+Implement next_fire in cron.py as described in its docstring (standard library only, Python 3.12). Pay attention to the edge cases and test your work before you finish.
